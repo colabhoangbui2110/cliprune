@@ -1,0 +1,501 @@
+use std::fmt;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::Duration;
+
+use crate::classify::{
+    classify_file_uris, classify_image, classify_text, sha256_hex,
+};
+use crate::store::{Clip, NewClip};
+
+pub const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+pub const SELF_COPY_SUPPRESS_MS: i64 = 2000;
+pub const YDOTOOL_DELAY_MS: u64 = 120;
+pub const SECRET_HINT_MIME: &str = "x-kde-passwordManagerHint";
+
+#[derive(Debug)]
+pub enum ClipError {
+    Io(io::Error),
+    Rejected(String),
+    CommandFailed(String),
+}
+
+impl fmt::Display for ClipError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "clipboard IO error: {e}"),
+            Self::Rejected(msg) => write!(f, "clipboard payload rejected: {msg}"),
+            Self::CommandFailed(msg) => write!(f, "clipboard command failed: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ClipError {}
+
+impl From<io::Error> for ClipError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureMime {
+    IgnoreSecret,
+    ImagePng,
+    FileUriList,
+    Text { has_html: bool },
+    IgnoreEmpty,
+}
+
+fn has_mime(mime_types: &[String], target: &str) -> bool {
+    mime_types
+        .iter()
+        .any(|m| m.eq_ignore_ascii_case(target) || m.starts_with(&format!("{target};")))
+}
+
+pub fn select_capture_mime(mime_types: &[String], secret_hint_value: Option<&str>) -> CaptureMime {
+    if has_mime(mime_types, SECRET_HINT_MIME)
+        && secret_hint_value.is_some_and(|v| v.trim().eq_ignore_ascii_case("secret"))
+    {
+        return CaptureMime::IgnoreSecret;
+    }
+
+    let has_text = has_mime(mime_types, "text/plain")
+        || has_mime(mime_types, "UTF8_STRING")
+        || has_mime(mime_types, "STRING");
+    let has_html = has_mime(mime_types, "text/html");
+    let has_uri = has_mime(mime_types, "text/uri-list");
+    let has_png = has_mime(mime_types, "image/png");
+
+    if has_uri {
+        CaptureMime::FileUriList
+    } else if has_png && !has_text {
+        CaptureMime::ImagePng
+    } else if has_text {
+        CaptureMime::Text { has_html }
+    } else if has_png {
+        CaptureMime::ImagePng
+    } else {
+        CaptureMime::IgnoreEmpty
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SelfCopyGuard {
+    window_ms: i64,
+    last: Option<(String, i64)>,
+}
+
+impl SelfCopyGuard {
+    pub fn new(window_ms: i64) -> Self {
+        Self {
+            window_ms,
+            last: None,
+        }
+    }
+
+    pub fn mark(&mut self, hash: &str, now_ms: i64) {
+        self.last = Some((hash.to_string(), now_ms + self.window_ms));
+    }
+
+    pub fn should_suppress(&mut self, hash: &str, now_ms: i64) -> bool {
+        if let Some((ref last_hash, deadline)) = self.last {
+            if now_ms > deadline {
+                self.last = None;
+                return false;
+            }
+            return last_hash == hash;
+        }
+        false
+    }
+}
+
+pub fn read_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    const SIG: &[u8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 24 || &bytes[..8] != SIG || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    Some((w, h))
+}
+
+pub fn read_temp_image_bounded(
+    path: &Path,
+    allowed_dir: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ClipError> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(ClipError::Rejected("temp image must be a regular file".into()));
+    }
+    let canon_allowed = fs::canonicalize(allowed_dir)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| ClipError::Rejected("temp image has no parent dir".into()))?;
+    let canon_parent = fs::canonicalize(parent)?;
+    if canon_parent != canon_allowed {
+        return Err(ClipError::Rejected(
+            "temp image path outside allowed directory".into(),
+        ));
+    }
+    if meta.len() > max_bytes as u64 {
+        let _ = fs::remove_file(path);
+        return Err(ClipError::Rejected("image exceeds 5 MB limit".into()));
+    }
+
+    let mut file = fs::File::open(path)?;
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    (&mut file)
+        .take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)?;
+    let _ = fs::remove_file(path);
+    if buf.len() > max_bytes {
+        return Err(ClipError::Rejected("image exceeds 5 MB limit".into()));
+    }
+    Ok(buf)
+}
+
+pub struct IngestPayload {
+    pub mime_types: Vec<String>,
+    pub text: Option<String>,
+    pub html: Option<String>,
+    pub uri_list: Option<String>,
+    pub image_temp_path: Option<String>,
+    pub image_width: Option<u32>,
+    pub image_height: Option<u32>,
+    pub source_app: Option<String>,
+    pub source_app_id: Option<String>,
+    pub password_secret: bool,
+}
+
+pub fn build_new_clip_from_ingest(
+    payload: IngestPayload,
+    allowed_temp_dir: &Path,
+    now_ms: i64,
+) -> Result<Option<NewClip>, ClipError> {
+    if payload.password_secret {
+        return Ok(None);
+    }
+
+    let selected = select_capture_mime(&payload.mime_types, None);
+
+    match selected {
+        CaptureMime::IgnoreSecret | CaptureMime::IgnoreEmpty => Ok(None),
+        CaptureMime::ImagePng => {
+            let Some(temp_path) = payload.image_temp_path else {
+                return Ok(None);
+            };
+            let bytes = read_temp_image_bounded(
+                Path::new(&temp_path),
+                allowed_temp_dir,
+                MAX_IMAGE_BYTES,
+            )?;
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            let dims = read_png_dimensions(&bytes);
+            let width = payload.image_width.or_else(|| dims.map(|d| d.0));
+            let height = payload.image_height.or_else(|| dims.map(|d| d.1));
+            let classified = classify_image(width, height, bytes.len());
+            Ok(Some(NewClip {
+                hash: sha256_hex(&bytes),
+                kind: classified.kind,
+                text_content: None,
+                html_content: None,
+                image_bytes: Some(bytes),
+                image_width: width,
+                image_height: height,
+                source_app: payload.source_app,
+                source_app_id: payload.source_app_id,
+                preview_meta: classified.preview_meta,
+                copied_at: now_ms,
+            }))
+        }
+        CaptureMime::FileUriList => {
+            let Some(uri_list) = payload.uri_list.or(payload.text) else {
+                return Ok(None);
+            };
+            if uri_list.trim().is_empty() {
+                return Ok(None);
+            }
+            let classified = classify_file_uris(&uri_list);
+            Ok(Some(NewClip {
+                hash: sha256_hex(uri_list.trim().as_bytes()),
+                kind: classified.kind,
+                text_content: Some(uri_list.trim().to_string()),
+                html_content: None,
+                image_bytes: None,
+                image_width: None,
+                image_height: None,
+                source_app: payload.source_app,
+                source_app_id: payload.source_app_id,
+                preview_meta: classified.preview_meta,
+                copied_at: now_ms,
+            }))
+        }
+        CaptureMime::Text { .. } => {
+            let Some(text) = payload.text else {
+                return Ok(None);
+            };
+            if text.trim().is_empty() {
+                return Ok(None);
+            }
+            let classified = classify_text(&text);
+            let html_content = payload.html.filter(|h| !h.trim().is_empty());
+            Ok(Some(NewClip {
+                hash: sha256_hex(text.as_bytes()),
+                kind: classified.kind,
+                text_content: Some(text),
+                html_content,
+                image_bytes: None,
+                image_width: None,
+                image_height: None,
+                source_app: payload.source_app,
+                source_app_id: payload.source_app_id,
+                preview_meta: classified.preview_meta,
+                copied_at: now_ms,
+            }))
+        }
+    }
+}
+
+pub fn ydotool_available() -> bool {
+    Command::new("which")
+        .arg("ydotool")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+pub fn copy_text_via_wl_copy(text: &str) -> Result<(), ClipError> {
+    let mut child = Command::new("wl-copy")
+        .arg("--type")
+        .arg("text/plain;charset=utf-8")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(text.as_bytes())?;
+    }
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        return Err(ClipError::CommandFailed(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn copy_via_wl_copy(
+    clip: &Clip,
+    images_dir: &Path,
+    _plain_only: bool,
+) -> Result<(), ClipError> {
+    if let Some(rel) = clip.image_path.as_deref() {
+        let bytes = fs::read(images_dir.join(rel))?;
+        let mut child = Command::new("wl-copy")
+            .arg("--type")
+            .arg("image/png")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(&bytes)?;
+        }
+        let out = child.wait_with_output()?;
+        if !out.status.success() {
+            return Err(ClipError::CommandFailed(
+                String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            ));
+        }
+        return Ok(());
+    }
+    let text = clip.text_content.as_deref().unwrap_or("");
+    copy_text_via_wl_copy(text)
+}
+
+pub fn trigger_ydotool_paste() -> Result<(), ClipError> {
+    thread::sleep(Duration::from_millis(YDOTOOL_DELAY_MS));
+    let out = Command::new("ydotool")
+        .args(["key", "29:1", "47:1", "47:0", "29:0"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()?;
+    if !out.status.success() {
+        return Err(ClipError::CommandFailed(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub struct WlWatcherHandle {
+    child: Child,
+}
+
+impl Drop for WlWatcherHandle {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn wl_paste_bytes(mime: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    let mut child = Command::new("wl-paste")
+        .args(["--no-newline", "--type", mime])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let mut buf = Vec::new();
+    let _ = stdout.take((max_bytes + 1) as u64).read_to_end(&mut buf);
+    let status = child.wait().ok()?;
+    if !status.success() || buf.len() > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
+
+fn wl_paste_list_types() -> Vec<String> {
+    let Ok(out) = Command::new("wl-paste").arg("--list-types").output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn now_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub fn spawn_wl_paste_watcher(
+    on_event: impl Fn(NewClip) + Send + 'static,
+) -> Option<WlWatcherHandle> {
+    let mut child = Command::new("wl-paste")
+        .args(["--watch", "sh", "-c", "printf 'C\\n'"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    // Give wl-paste a brief moment to fail immediately on compositors without wlr-data-control (e.g. Mutter 50.1).
+    thread::sleep(Duration::from_millis(120));
+    if let Ok(Some(_)) = child.try_wait() {
+        return None;
+    }
+
+    let stdout = child.stdout.take()?;
+    thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines() {
+            if line.is_err() {
+                break;
+            }
+            let mime_types = wl_paste_list_types();
+            let secret_hint = if has_mime(&mime_types, SECRET_HINT_MIME) {
+                wl_paste_bytes(SECRET_HINT_MIME, 256)
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+            } else {
+                None
+            };
+            match select_capture_mime(&mime_types, secret_hint.as_deref()) {
+                CaptureMime::IgnoreSecret | CaptureMime::IgnoreEmpty => {}
+                CaptureMime::ImagePng => {
+                    if let Some(bytes) = wl_paste_bytes("image/png", MAX_IMAGE_BYTES)
+                        && !bytes.is_empty()
+                    {
+                        let dims = read_png_dimensions(&bytes);
+                        let (w, h) = dims.map_or((None, None), |(w, h)| (Some(w), Some(h)));
+                        let classified = classify_image(w, h, bytes.len());
+                        on_event(NewClip {
+                            hash: sha256_hex(&bytes),
+                            kind: classified.kind,
+                            text_content: None,
+                            html_content: None,
+                            image_bytes: Some(bytes),
+                            image_width: w,
+                            image_height: h,
+                            source_app: None,
+                            source_app_id: None,
+                            preview_meta: classified.preview_meta,
+                            copied_at: now_unix_ms(),
+                        });
+                    }
+                }
+                CaptureMime::FileUriList => {
+                    if let Some(bytes) = wl_paste_bytes("text/uri-list", MAX_IMAGE_BYTES) {
+                        let uri = String::from_utf8_lossy(&bytes).into_owned();
+                        if !uri.trim().is_empty() {
+                            let classified = classify_file_uris(&uri);
+                            on_event(NewClip {
+                                hash: sha256_hex(uri.trim().as_bytes()),
+                                kind: classified.kind,
+                                text_content: Some(uri.trim().to_string()),
+                                html_content: None,
+                                image_bytes: None,
+                                image_width: None,
+                                image_height: None,
+                                source_app: None,
+                                source_app_id: None,
+                                preview_meta: classified.preview_meta,
+                                copied_at: now_unix_ms(),
+                            });
+                        }
+                    }
+                }
+                CaptureMime::Text { has_html } => {
+                    let text_mime = if has_mime(&mime_types, "text/plain;charset=utf-8") {
+                        "text/plain;charset=utf-8"
+                    } else {
+                        "text/plain"
+                    };
+                    if let Some(bytes) = wl_paste_bytes(text_mime, MAX_IMAGE_BYTES) {
+                        let text = String::from_utf8_lossy(&bytes).into_owned();
+                        if !text.trim().is_empty() {
+                            let html = if has_html {
+                                wl_paste_bytes("text/html", MAX_IMAGE_BYTES)
+                                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                                    .filter(|h| !h.trim().is_empty())
+                            } else {
+                                None
+                            };
+                            let classified = classify_text(&text);
+                            on_event(NewClip {
+                                hash: sha256_hex(text.as_bytes()),
+                                kind: classified.kind,
+                                text_content: Some(text),
+                                html_content: html,
+                                image_bytes: None,
+                                image_width: None,
+                                image_height: None,
+                                source_app: None,
+                                source_app_id: None,
+                                preview_meta: classified.preview_meta,
+                                copied_at: now_unix_ms(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    Some(WlWatcherHandle { child })
+}
