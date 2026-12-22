@@ -135,25 +135,31 @@ export default class ClipRuneBridgeExtension extends Extension {
         this._clipWindow = null;
     }
 
+    _schedulePlacement(place) {
+        this._lastPlacement = place;
+        if (this._placeTimer)
+            GLib.source_remove(this._placeTimer);
+        this._placeTimer = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+            this._placeTimer = 0;
+            this._applyPlacement(this._lastPlacement);
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
     _maybeTrackWindow(win) {
         if (!isClipRuneWindow(win))
             return;
         this._disconnectTrackedWindow();
         this._clipWindow = win;
         this._winSignals.push(win.connect('shown', () => {
-            if (this._placeTimer)
-                GLib.source_remove(this._placeTimer);
-            this._placeTimer = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
-                this._placeTimer = 0;
-                this._applyPlacement(this._lastPlacement);
-                return GLib.SOURCE_REMOVE;
-            });
+            this._schedulePlacement(this._lastPlacement);
         }));
         this._winSignals.push(win.connect('unmanaged', () => {
             this._disconnectTrackedWindow();
             this._restorePrevFocus();
         }));
-        this._applyPlacement(this._lastPlacement);
+        if (win.get_compositor_private?.())
+            this._schedulePlacement(this._lastPlacement);
     }
 
     _restorePrevFocus() {
@@ -174,7 +180,7 @@ export default class ClipRuneBridgeExtension extends Extension {
             return;
         }
         const win = this._clipWindow;
-        if (!win)
+        if (!win || !win.get_compositor_private?.())
             return;
         try {
             const monitor = Main.layoutManager.currentMonitor

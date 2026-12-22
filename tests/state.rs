@@ -319,3 +319,46 @@ fn toggle_visibility_uses_serialized_state_and_generation_counter() {
     assert!(!st.should_apply_delayed_hide(g1));
     assert!(st.should_apply_delayed_hide(2));
 }
+
+#[test]
+fn close_settings_emits_sync_placement_modal_false() {
+    let (_tmp, mut st) = make_state("close-settings");
+    st.settings_open = true;
+    st.confirm_clear_history = true;
+    let fx = st.close_settings();
+    assert!(!st.settings_open);
+    assert!(!st.confirm_clear_history);
+    assert!(fx.iter().any(|e| matches!(e, UiEffect::SyncPlacement { modal_open: false, .. })));
+}
+
+#[test]
+fn clear_stack_and_pop_next_stack_work_and_keep_history() {
+    let (_tmp, mut st) = make_state("clear-stack");
+    st.on_ingest(new_text("one", 1), 1).unwrap();
+    st.on_ingest(new_text("two", 2), 2).unwrap();
+    let id1 = st.clips.iter().find(|c| c.text_content.as_deref() == Some("one")).unwrap().id;
+    let id2 = st.clips.iter().find(|c| c.text_content.as_deref() == Some("two")).unwrap().id;
+    st.store.stack_push(id1).unwrap();
+    st.store.stack_push(id2).unwrap();
+    st.set_tab(QueryTab::Stack);
+
+    let fx = st.pop_next_stack(false, 100);
+    assert!(matches!(
+        &fx[0],
+        UiEffect::CopyAndHide { clip, .. } if clip.id == id1
+    ));
+    assert_eq!(st.counts.2, 1);
+
+    st.clear_stack(101);
+    assert_eq!(st.counts.2, 0);
+    assert_eq!(st.counts.0, 2); // History intact
+}
+
+#[test]
+fn open_pin_picker_works_when_clips_empty() {
+    let (_tmp, mut st) = make_state("pin-empty-open");
+    assert!(st.clips.is_empty());
+    let fx = st.open_pin_picker();
+    assert!(st.pin_picker_open);
+    assert!(fx.iter().any(|e| matches!(e, UiEffect::SyncPlacement { modal_open: true, .. })));
+}

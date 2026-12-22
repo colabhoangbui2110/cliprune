@@ -85,7 +85,7 @@ fn initial_size_for_layout(layout: LayoutKind) -> (f32, f32) {
     match layout {
         LayoutKind::BottomStrip => (1280.0, 305.0),
         LayoutKind::Spotlight => (880.0, 520.0),
-        LayoutKind::FloatingDock => (940.0, 480.0),
+        LayoutKind::FloatingDock => (940.0, 280.0),
     }
 }
 
@@ -103,7 +103,11 @@ fn run_headless_ui(args: Vec<String>) {
         min_size: Some((420.0, 220.0)),
         ..AppSpec::without_init("ClipRune", (1280.0, 305.0), view)
     };
-    App::new(spec).with_state(model).args(args).run();
+    App::new(spec)
+        .with_state(model)
+        .transparent(true)
+        .args(args)
+        .run();
     let _ = fs::remove_dir_all(&temp_dir);
 }
 
@@ -235,6 +239,7 @@ fn run_daemon(show_on_start: bool) -> i32 {
     let win_opts = WindowOptions::default()
         .borderless(true)
         .always_on_top(true)
+        .transparent(true)
         .visible(false);
 
     let blur_handle_cell: Arc<Mutex<Option<rune::AppHandle<UiModel>>>> = Arc::new(Mutex::new(None));

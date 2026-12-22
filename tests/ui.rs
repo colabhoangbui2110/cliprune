@@ -190,3 +190,103 @@ fn pin_picker_renames_and_deletes_pinboard() {
     rt.frame(1.0 / 60.0);
     assert!(rt.state.app.pinboards.iter().all(|p| p.id != first_id));
 }
+
+#[test]
+fn settings_close_button_emits_sync_placement_false() {
+    use cliprune::state::UiEffect;
+    use std::sync::{Arc, Mutex};
+
+    let (_tmp, mut model) = make_model("settings-close-fx");
+    let captured: Arc<Mutex<Vec<UiEffect>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_cb = Arc::clone(&captured);
+    model.effect_sink = Some(Arc::new(move |fx| {
+        cap_cb.lock().unwrap().push(fx);
+    }));
+    let env = Env { system_dark: true, scale: 1.0 };
+    let mut rt = Runtime::new(model, view, (1280.0, 540.0), env);
+    rt.frame(0.0);
+
+    rt.click("settings-btn");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.app.settings_open);
+
+    rt.click("settings-close");
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.app.settings_open);
+    let events = captured.lock().unwrap();
+    assert!(matches!(
+        events.last(),
+        Some(UiEffect::SyncPlacement { modal_open: false, .. })
+    ));
+}
+
+#[test]
+fn bottom_strip_filter_chips_and_card_actions_work() {
+    let (_tmp, model) = make_model("strip-actions");
+    let env = Env { system_dark: true, scale: 1.0 };
+    let mut rt = Runtime::new(model, view, (1280.0, 305.0), env);
+    rt.frame(0.0);
+    assert_eq!(rt.state.app.clips.len(), 2);
+
+    rt.click("filter-code");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.app.clips.len(), 1);
+    assert_eq!(rt.state.app.clips[0].kind, ClipKind::Code);
+
+    rt.click("clear-filters-btn");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.app.clips.len(), 2);
+
+    rt.click("card-pin-0");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.app.pin_picker_open);
+    rt.click("pin-picker-close");
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.app.pin_picker_open);
+
+    rt.click("pinboard-add-btn");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.app.pin_picker_open);
+}
+
+#[test]
+fn stack_toolbar_and_card_reorder_controls_work() {
+    let (_tmp, mut model) = make_model("stack-controls");
+    let id0 = model.app.clips[0].id;
+    let id1 = model.app.clips[1].id;
+    model.app.store.stack_push(id0).unwrap();
+    model.app.store.stack_push(id1).unwrap();
+    model.app.set_tab(QueryTab::Stack);
+    let env = Env { system_dark: true, scale: 1.0 };
+    let mut rt = Runtime::new(model, view, (1280.0, 305.0), env);
+    rt.frame(0.0);
+    assert_eq!(rt.state.app.clips[0].id, id0);
+
+    rt.click("stack-rec-toggle");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.app.stack_recording);
+
+    rt.click("card-stack-left-1");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.app.clips[0].id, id1);
+
+    rt.click("card-stack-remove-0");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.app.counts.2, 1);
+
+    rt.click("stack-clear-btn");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.app.counts.2, 0);
+}
+
+#[test]
+fn pinboard_empty_state_renders() {
+    let (_tmp, mut model) = make_model("pb-empty");
+    let links_id = model.app.pinboards[1].id;
+    model.app.set_tab(QueryTab::Pinboard(links_id));
+    let env = Env { system_dark: true, scale: 1.0 };
+    let mut rt = Runtime::new(model, view, (1280.0, 305.0), env);
+    rt.frame(0.0);
+    assert!(rt.find("empty-state").is_some());
+    assert!(rt.state.app.clips.is_empty());
+}

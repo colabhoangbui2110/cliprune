@@ -153,6 +153,78 @@ impl AppState {
         Ok(())
     }
 
+    pub fn active_pinboard_name(&self) -> Option<&str> {
+        match self.tab {
+            QueryTab::Pinboard(id) => self
+                .pinboards
+                .iter()
+                .find(|pb| pb.id == id)
+                .map(|pb| pb.name.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn clear_filters(&mut self) {
+        self.search.clear();
+        self.type_filter = None;
+        self.selected_index = 0;
+        let _ = self.refresh();
+    }
+
+    pub fn close_settings(&mut self) -> Vec<UiEffect> {
+        self.settings_open = false;
+        self.confirm_clear_history = false;
+        vec![self.placement_effect()]
+    }
+
+    pub fn open_pin_picker(&mut self) -> Vec<UiEffect> {
+        self.pin_picker_open = true;
+        self.settings_open = false;
+        self.confirm_clear_history = false;
+        vec![self.placement_effect()]
+    }
+
+    pub fn clear_stack(&mut self, now_ms: i64) {
+        if self.store.stack_clear().is_ok() {
+            let _ = self.refresh();
+            self.set_toast("Đã xóa toàn bộ Paste Stack", now_ms);
+        }
+    }
+
+    pub fn pop_next_stack(&mut self, plain_text: bool, now_ms: i64) -> Vec<UiEffect> {
+        if let Ok(Some(head)) = self.store.stack_pop_head() {
+            let pos = head.stack_position;
+            let _ = self.refresh();
+            self.visible = false;
+            self.quick_look = false;
+            self.search_focused = false;
+            return vec![UiEffect::CopyAndHide {
+                clip: head,
+                plain_text,
+                pop_stack_pos: pos,
+                show_generation: self.show_generation,
+            }];
+        }
+        self.set_toast("Paste Stack đang trống", now_ms);
+        Vec::new()
+    }
+
+    pub fn reorder_stack_at(&mut self, index: usize, delta: i32) {
+        if self.tab != QueryTab::Stack || self.clips.is_empty() {
+            return;
+        }
+        self.selected_index = index.min(self.clips.len() - 1);
+        self.reorder_selected_stack(delta);
+    }
+
+    pub fn delete_clip_at(&mut self, index: usize, now_ms: i64) {
+        if index >= self.clips.len() {
+            return;
+        }
+        self.selected_index = index;
+        self.delete_selected(now_ms);
+    }
+
     pub fn selected_clip(&self) -> Option<&Clip> {
         self.clips.get(self.selected_index)
     }
@@ -395,22 +467,7 @@ impl AppState {
     fn activate_primary(&mut self, plain_text: bool, now_ms: i64) -> Vec<UiEffect> {
         if self.tab == QueryTab::Stack {
             // In Stack tab, Enter / Shift+Enter always pop the FIFO head (#1).
-            if let Ok(Some(head)) = self.store.stack_pop_head() {
-                let pos = head.stack_position;
-                let _ = self.refresh();
-                self.visible = false;
-                self.quick_look = false;
-                return vec![
-                    UiEffect::CopyAndHide {
-                        clip: head,
-                        plain_text,
-                        pop_stack_pos: pos,
-                        show_generation: self.show_generation,
-                    },
-                ];
-            }
-            self.set_toast("Paste Stack đang trống", now_ms);
-            return Vec::new();
+            return self.pop_next_stack(plain_text, now_ms);
         }
         self.copy_clip_at(self.selected_index, plain_text, now_ms)
     }
