@@ -1,0 +1,255 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use cliprune::classify::{ClipKind, sha256_hex};
+use cliprune::store::{
+    AutoPasteMode, ClipQuery, LayoutKind, NewClip, QueryTab, Settings, Store, ThemeMode,
+};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cliprune-test-{prefix}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn text_clip(text: &str, copied_at: i64, source_app: Option<&str>) -> NewClip {
+    NewClip {
+        hash: sha256_hex(text.as_bytes()),
+        kind: ClipKind::Text,
+        text_content: Some(text.to_string()),
+        html_content: None,
+        image_bytes: None,
+        image_width: None,
+        image_height: None,
+        source_app: source_app.map(str::to_string),
+        source_app_id: source_app.map(|s| s.to_lowercase()),
+        preview_meta: format!("{} ký tự", text.chars().count()),
+        copied_at,
+    }
+}
+
+fn img_clip(bytes: &[u8], copied_at: i64, source_app: Option<&str>) -> NewClip {
+    NewClip {
+        hash: sha256_hex(bytes),
+        kind: ClipKind::Image,
+        text_content: None,
+        html_content: None,
+        image_bytes: Some(bytes.to_vec()),
+        image_width: Some(2),
+        image_height: Some(2),
+        source_app: source_app.map(str::to_string),
+        source_app_id: None,
+        preview_meta: "PNG · 2×2".to_string(),
+        copied_at,
+    }
+}
+
+#[test]
+fn initializes_permissions_wal_and_seed_pinboards() {
+    let tmp = TempDir::new("init");
+    let data_dir = tmp.0.join("cliprune");
+    let store = Store::open(&data_dir).unwrap();
+
+    let dir_mode = fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(dir_mode, 0o700);
+    let db_mode = fs::metadata(data_dir.join("cliprune.db"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(db_mode, 0o600);
+
+    let boards = store.list_pinboards().unwrap();
+    assert_eq!(boards.len(), 2);
+    assert_eq!(boards[0].name, "Code");
+    assert_eq!(boards[1].name, "Links");
+
+    for b in boards {
+        store.delete_pinboard(b.id).unwrap();
+    }
+    drop(store);
+
+    let reopened = Store::open(&data_dir).unwrap();
+    assert!(reopened.list_pinboards().unwrap().is_empty());
+}
+
+#[test]
+fn dedup_and_retention_protect_pinned_and_stacked_items_and_images() {
+    let tmp = TempDir::new("retention");
+    let store = Store::open(&tmp.0).unwrap();
+    let mut settings = store.load_settings().unwrap();
+    settings.max_history = 2;
+    store.save_settings(&settings).unwrap();
+
+    let png_a = b"\x89PNG-clip-A";
+    let png_old = b"\x89PNG-clip-old";
+
+    let (a, inserted_a) = store.insert_or_bump_clip(img_clip(png_a, 10, Some("Firefox"))).unwrap();
+    assert!(inserted_a);
+    let img_a_path = store.images_dir().join(a.image_path.as_ref().unwrap());
+    assert!(img_a_path.exists());
+    assert_eq!(fs::metadata(&img_a_path).unwrap().permissions().mode() & 0o777, 0o600);
+
+    let code_board = store.list_pinboards().unwrap()[0].id;
+    store.set_clip_pinboard(a.id, code_board, true, 11).unwrap();
+
+    let (b, _) = store.insert_or_bump_clip(text_clip("stacked-b", 20, None)).unwrap();
+    store.stack_push(b.id).unwrap();
+
+    let (old_img, _) = store.insert_or_bump_clip(img_clip(png_old, 30, None)).unwrap();
+    let old_img_path = store.images_dir().join(old_img.image_path.as_ref().unwrap());
+    assert!(old_img_path.exists());
+
+    store.insert_or_bump_clip(text_clip("unpinned-1", 40, None)).unwrap();
+    store.insert_or_bump_clip(text_clip("unpinned-2", 50, None)).unwrap();
+
+    // old_img should be evicted along with its PNG file; pinned A and stacked B survive.
+    assert!(!old_img_path.exists());
+    assert!(img_a_path.exists());
+
+    // Re-insert A with None source_app -> keeps existing "Firefox", bumps copied_at, single row.
+    let (a_bumped, inserted_again) = store.insert_or_bump_clip(img_clip(png_a, 60, None)).unwrap();
+    assert!(!inserted_again);
+    assert_eq!(a_bumped.id, a.id);
+    assert_eq!(a_bumped.copied_at, 60);
+    assert_eq!(a_bumped.source_app.as_deref(), Some("Firefox"));
+    assert!(a_bumped.pinboard_ids.contains(&code_board));
+
+    let all = store
+        .list_clips(&ClipQuery {
+            tab: QueryTab::History,
+            kind: None,
+            search: String::new(),
+        })
+        .unwrap();
+    let hashes: Vec<&str> = all.iter().map(|c| c.hash.as_str()).collect();
+    assert!(hashes.contains(&a.hash.as_str()));
+    assert!(hashes.contains(&b.hash.as_str()));
+    assert!(!hashes.contains(&old_img.hash.as_str()));
+}
+
+#[test]
+fn search_matches_vietnamese_and_source_app() {
+    let tmp = TempDir::new("search");
+    let store = Store::open(&tmp.0).unwrap();
+    store
+        .insert_or_bump_clip(text_clip("Ghi chú Đà Nẵng hôm nay", 1, Some("Firefox")))
+        .unwrap();
+    store
+        .insert_or_bump_clip(text_clip("Other item", 2, Some("Terminal")))
+        .unwrap();
+
+    let by_vn = store
+        .list_clips(&ClipQuery {
+            tab: QueryTab::History,
+            kind: None,
+            search: "đà nẵng".into(),
+        })
+        .unwrap();
+    assert_eq!(by_vn.len(), 1);
+    assert_eq!(by_vn[0].source_app.as_deref(), Some("Firefox"));
+
+    let by_app = store
+        .list_clips(&ClipQuery {
+            tab: QueryTab::History,
+            kind: None,
+            search: "firefox".into(),
+        })
+        .unwrap();
+    assert_eq!(by_app.len(), 1);
+}
+
+#[test]
+fn clear_unpinned_history_preserves_pinboards_and_stack() {
+    let tmp = TempDir::new("clear");
+    let store = Store::open(&tmp.0).unwrap();
+    let board = store.list_pinboards().unwrap()[0].id;
+    let (pinned, _) = store.insert_or_bump_clip(text_clip("keep-pinned", 1, None)).unwrap();
+    store.set_clip_pinboard(pinned.id, board, true, 2).unwrap();
+    let (stacked, _) = store.insert_or_bump_clip(text_clip("keep-stacked", 3, None)).unwrap();
+    store.stack_push(stacked.id).unwrap();
+    store.insert_or_bump_clip(text_clip("drop-me", 4, None)).unwrap();
+
+    let removed = store.clear_unpinned_history().unwrap();
+    assert_eq!(removed, 1);
+    assert_eq!(store.counts().unwrap(), (2, 1, 1));
+}
+
+#[test]
+fn stack_handles_duplicates_edges_and_empty_pop() {
+    let tmp = TempDir::new("stack");
+    let store = Store::open(&tmp.0).unwrap();
+    assert!(store.stack_pop_head().unwrap().is_none());
+
+    let (a, _) = store.insert_or_bump_clip(text_clip("A", 1, None)).unwrap();
+    let (b, _) = store.insert_or_bump_clip(text_clip("B", 2, None)).unwrap();
+    let p1 = store.stack_push(a.id).unwrap();
+    let p2 = store.stack_push(b.id).unwrap();
+    let p3 = store.stack_push(a.id).unwrap();
+    assert!(p1 < p2 && p2 < p3);
+
+    // Edge reorders are safe no-ops.
+    store.stack_reorder(p1, -1).unwrap();
+    store.stack_reorder(p3, 1).unwrap();
+    let listed = store.stack_list().unwrap();
+    assert_eq!(
+        listed.iter().map(|c| c.text_content.as_deref().unwrap()).collect::<Vec<_>>(),
+        vec!["A", "B", "A"]
+    );
+
+    // Reorder p2 up -> [B, A, A]
+    store.stack_reorder(p2, -1).unwrap();
+    let listed = store.stack_list().unwrap();
+    assert_eq!(
+        listed.iter().map(|c| c.text_content.as_deref().unwrap()).collect::<Vec<_>>(),
+        vec!["B", "A", "A"]
+    );
+
+    // Pop first duplicate leaves second A intact.
+    let first = store.stack_pop_head().unwrap().unwrap();
+    assert_eq!(first.text_content.as_deref(), Some("B"));
+    let second_pos = store.stack_list().unwrap()[0].stack_position.unwrap();
+    let popped_dup = store.stack_pop_position(second_pos).unwrap().unwrap();
+    assert_eq!(popped_dup.id, a.id);
+    assert_eq!(store.stack_list().unwrap().len(), 1);
+    assert_eq!(store.stack_list().unwrap()[0].id, a.id);
+
+    store.stack_clear().unwrap();
+    assert!(store.stack_list().unwrap().is_empty());
+}
+
+#[test]
+fn settings_round_trip() {
+    let tmp = TempDir::new("settings");
+    let store = Store::open(&tmp.0).unwrap();
+    let custom = Settings {
+        layout: LayoutKind::FloatingDock,
+        theme: ThemeMode::Light,
+        max_history: 1000,
+        auto_paste: AutoPasteMode::Ydotool,
+        paused: true,
+    };
+    store.save_settings(&custom).unwrap();
+    drop(store);
+
+    let reopened = Store::open(&tmp.0).unwrap();
+    assert_eq!(reopened.load_settings().unwrap(), custom);
+}
