@@ -381,3 +381,71 @@ fn filters_by_source_secret_pinboard_pinned_and_time_and_lists_sources() {
     let sources = store.list_source_apps().unwrap();
     assert_eq!(sources, vec!["code", "vs code", "Terminal"]);
 }
+
+#[test]
+fn search_supports_accentless_vietnamese_multitoken_and_ranking() {
+    let tmp = TempDir::new("vn-search");
+    let store = Store::open(&tmp.0).unwrap();
+    store
+        .insert_or_bump_clip(text_clip("theme dark config", 30, Some("VS Code")))
+        .unwrap();
+    let (note, _) = store
+        .insert_or_bump_clip(text_clip(
+            "neo 4 cạnh; lưu ý thêm là Auto-mask trong SQLite",
+            20,
+            Some("antigravity-app"),
+        ))
+        .unwrap();
+    let (danang, _) = store
+        .insert_or_bump_clip(text_clip("Ghi chú Đà Nẵng hôm nay", 10, Some("Firefox")))
+        .unwrap();
+
+    // Accentless "them" matches both "thêm" (whole word) and "theme" (prefix), ranking "thêm" first.
+    let them = store
+        .list_clips(&ClipQuery {
+            search: "them".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(them.len(), 2);
+    assert_eq!(them[0].id, note.id);
+
+    // Accented "thêm" matches only the accented clip.
+    let them_accent = store
+        .list_clips(&ClipQuery {
+            search: "thêm".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(them_accent.len(), 1);
+    assert_eq!(them_accent[0].id, note.id);
+
+    // Accentless multi-word Vietnamese phrase.
+    let dn = store
+        .list_clips(&ClipQuery {
+            search: "da nang".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(dn.len(), 1);
+    assert_eq!(dn[0].id, danang.id);
+
+    // Out-of-order multi-token AND across text + source app.
+    let multi = store
+        .list_clips(&ClipQuery {
+            search: "them sqlite".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(multi.len(), 1);
+    assert_eq!(multi[0].id, note.id);
+
+    let cross_field = store
+        .list_clips(&ClipQuery {
+            search: "them antigravity".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(cross_field.len(), 1);
+    assert_eq!(cross_field[0].id, note.id);
+}

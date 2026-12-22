@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::classify::{ClipKind, is_sensitive_text, source_display_name};
+use crate::classify::{ClipKind, is_sensitive_text, search_match_score, source_display_name};
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -718,20 +718,27 @@ impl Store {
             clips.retain(|c| c.copied_at >= cutoff);
         }
 
-        let needle = query.search.trim().to_lowercase();
-        if !needle.is_empty() {
-            clips.retain(|c| {
-                c.text_content
-                    .as_deref()
-                    .is_some_and(|t| t.to_lowercase().contains(&needle))
-                    || c.preview_meta.to_lowercase().contains(&needle)
-                    || c.source_app
-                        .as_deref()
-                        .is_some_and(|a| a.to_lowercase().contains(&needle))
-                    || c.source_app_id
-                        .as_deref()
-                        .is_some_and(|a| a.to_lowercase().contains(&needle))
-            });
+        let q = query.search.trim();
+        if !q.is_empty() {
+            let mut scored: Vec<(u32, Clip)> = clips
+                .into_iter()
+                .filter_map(|c| {
+                    let score = search_match_score(
+                        q,
+                        &[
+                            c.text_content.as_deref().unwrap_or(""),
+                            c.preview_meta.as_str(),
+                            c.source_app.as_deref().unwrap_or(""),
+                            c.source_app_id.as_deref().unwrap_or(""),
+                        ],
+                    )?;
+                    Some((score, c))
+                })
+                .collect();
+            if query.tab != QueryTab::Stack {
+                scored.sort_by(|a, b| b.0.cmp(&a.0));
+            }
+            clips = scored.into_iter().map(|(_, c)| c).collect();
         }
         Ok(clips)
     }

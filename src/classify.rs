@@ -554,3 +554,132 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> String {
     out.push('…');
     out
 }
+
+pub fn fold_vietnamese(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.to_lowercase().chars() {
+        if ('\u{0300}'..='\u{036f}').contains(&ch) {
+            continue;
+        }
+        let mapped = match ch {
+            'à' | 'á' | 'ả' | 'ã' | 'ạ' | 'ă' | 'ằ' | 'ắ' | 'ẳ' | 'ẵ' | 'ặ' | 'â' | 'ầ' | 'ấ'
+            | 'ẩ' | 'ẫ' | 'ậ' => 'a',
+            'è' | 'é' | 'ẻ' | 'ẽ' | 'ẹ' | 'ê' | 'ề' | 'ế' | 'ể' | 'ễ' | 'ệ' => 'e',
+            'ì' | 'í' | 'ỉ' | 'ĩ' | 'ị' => 'i',
+            'ò' | 'ó' | 'ỏ' | 'õ' | 'ọ' | 'ô' | 'ồ' | 'ố' | 'ổ' | 'ỗ' | 'ộ' | 'ơ' | 'ờ' | 'ớ'
+            | 'ở' | 'ỡ' | 'ợ' => 'o',
+            'ù' | 'ú' | 'ủ' | 'ũ' | 'ụ' | 'ư' | 'ừ' | 'ứ' | 'ử' | 'ữ' | 'ự' => 'u',
+            'ỳ' | 'ý' | 'ỷ' | 'ỹ' | 'ỵ' => 'y',
+            'đ' => 'd',
+            other => other,
+        };
+        out.push(mapped);
+    }
+    out
+}
+
+fn best_token_score(haystack: &str, needle: &str) -> u32 {
+    if needle.is_empty() {
+        return 0;
+    }
+    let mut best = 0;
+    for (start, matched) in haystack.match_indices(needle) {
+        let end = start + matched.len();
+        let left_ok = start == 0
+            || !haystack[..start]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric);
+        let right_ok = end == haystack.len()
+            || !haystack[end..]
+                .chars()
+                .next()
+                .is_some_and(char::is_alphanumeric);
+        let score = if left_ok && right_ok {
+            40
+        } else if left_ok {
+            25
+        } else {
+            10
+        };
+        if score > best {
+            best = score;
+            if best == 40 {
+                break;
+            }
+        }
+    }
+    best
+}
+
+pub fn search_match_score(query: &str, fields: &[&str]) -> Option<u32> {
+    let q_lower = query.trim().to_lowercase();
+    if q_lower.is_empty() {
+        return Some(0);
+    }
+    let tokens: Vec<(&str, String, bool)> = q_lower
+        .split_whitespace()
+        .map(|tok| {
+            let folded = fold_vietnamese(tok);
+            let has_diacritics = tok != folded;
+            (tok, folded, has_diacritics)
+        })
+        .collect();
+    if tokens.is_empty() {
+        return Some(0);
+    }
+
+    let prepared: Vec<(String, String)> = fields
+        .iter()
+        .filter(|f| !f.is_empty())
+        .map(|f| {
+            let lower = f.to_lowercase();
+            let folded = fold_vietnamese(&lower);
+            (lower, folded)
+        })
+        .collect();
+
+    let mut total = 0u32;
+    for (tok_lower, tok_folded, has_diacritics) in &tokens {
+        let mut best = 0u32;
+        for (lower, folded) in &prepared {
+            let score = if *has_diacritics {
+                best_token_score(lower, tok_lower)
+            } else {
+                let folded_score = best_token_score(folded, tok_folded);
+                if folded_score > 0 {
+                    let exact_bonus = if best_token_score(lower, tok_lower) > 0 {
+                        5
+                    } else {
+                        0
+                    };
+                    folded_score + exact_bonus
+                } else {
+                    0
+                }
+            };
+            if score > best {
+                best = score;
+            }
+        }
+        if best == 0 {
+            return None;
+        }
+        total += best;
+    }
+
+    if tokens.len() > 1 {
+        let q_folded = fold_vietnamese(&q_lower);
+        let q_has_diacritics = q_lower != q_folded;
+        if prepared.iter().any(|(lower, _)| lower.contains(&q_lower)) {
+            total += 120;
+        } else if !q_has_diacritics
+            && prepared
+                .iter()
+                .any(|(_, folded)| folded.contains(&q_folded))
+        {
+            total += 100;
+        }
+    }
+    Some(total)
+}

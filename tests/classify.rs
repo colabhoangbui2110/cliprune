@@ -139,3 +139,24 @@ fn detects_and_masks_sensitive_text_and_formats_source() {
     );
     assert_eq!(source_display_name(None, None), None);
 }
+
+#[test]
+fn folds_vietnamese_diacritics_and_scores_search_matches() {
+    use cliprune::classify::{fold_vietnamese, search_match_score};
+
+    assert_eq!(
+        fold_vietnamese("Lưu ý thêm ở Đà Nẵng — ĐẶC BIỆT"),
+        "luu y them o da nang — dac biet"
+    );
+    assert_eq!(fold_vietnamese("the\u{0302}m"), "them");
+
+    let whole = search_match_score("them", &["lưu ý thêm"]).unwrap();
+    let prefix = search_match_score("them", &["theme dark"]).unwrap();
+    let infix = search_match_score("them", &["anthem"]).unwrap();
+    assert!(whole > prefix);
+    assert!(prefix > infix);
+
+    assert!(search_match_score("thêm", &["theme dark"]).is_none());
+    assert!(search_match_score("thêm", &["lưu ý thêm"]).is_some());
+    assert!(search_match_score("sqlite them", &["lưu ý thêm trong SQLite"]).is_some());
+}
