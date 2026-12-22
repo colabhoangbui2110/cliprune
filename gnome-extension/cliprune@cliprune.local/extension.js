@@ -1,6 +1,5 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
-import GObject from 'gi://GObject';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 
@@ -14,47 +13,6 @@ const MAX_IPC_BYTES = 960 * 1024;
 const SECRET_HINT_MIME = 'x-kde-passwordManagerHint';
 const TEXT_DECODER = new TextDecoder('utf-8');
 const TEXT_ENCODER = new TextEncoder();
-
-const BoundedOutputStream = GObject.registerClass(
-    class BoundedOutputStream extends Gio.OutputStream {
-        _init(maxBytes) {
-            super._init();
-            this._maxBytes = maxBytes;
-            this._total = 0;
-            this._chunks = [];
-            this._overflow = false;
-        }
-
-        vfunc_write_fn(buffer, _cancellable) {
-            const len = buffer.length;
-            this._total += len;
-            if (this._total > this._maxBytes) {
-                this._overflow = true;
-                this._chunks = [];
-                throw new GLib.Error(
-                    Gio.IOErrorEnum,
-                    Gio.IOErrorEnum.FAILED,
-                    'clipboard payload exceeds limit'
-                );
-            }
-            this._chunks.push(buffer.slice());
-            return len;
-        }
-
-        takeBytes() {
-            if (this._overflow)
-                return null;
-            const out = new Uint8Array(this._total);
-            let offset = 0;
-            for (const c of this._chunks) {
-                out.set(c, offset);
-                offset += c.length;
-            }
-            this._chunks = [];
-            return out;
-        }
-    }
-);
 
 function runtimeDir() {
     return GLib.get_user_runtime_dir() || `/tmp/cliprune-${GLib.get_real_name()}`;
@@ -109,12 +67,13 @@ export default class ClipRuneBridgeExtension extends Extension {
         this._prevWindow = null;
         this._winSignals = [];
 
+        this._placeTimer = 0;
         this._selection = global.display.get_selection();
         this._selHandlerId = this._selection.connect(
             'owner-changed',
             (_sel, selType, _source) => {
                 if (selType === Meta.SelectionType.SELECTION_CLIPBOARD)
-                    this._onClipboardChanged().catch(() => {});
+                    this._onClipboardChanged().catch(err => console.error('[ClipRune] clipboard error:', err));
             }
         );
 
@@ -141,6 +100,10 @@ export default class ClipRuneBridgeExtension extends Extension {
         if (this._reconnectTimer) {
             GLib.source_remove(this._reconnectTimer);
             this._reconnectTimer = 0;
+        }
+        if (this._placeTimer) {
+            GLib.source_remove(this._placeTimer);
+            this._placeTimer = 0;
         }
         if (this._selHandlerId) {
             this._selection.disconnect(this._selHandlerId);
@@ -178,7 +141,13 @@ export default class ClipRuneBridgeExtension extends Extension {
         this._disconnectTrackedWindow();
         this._clipWindow = win;
         this._winSignals.push(win.connect('shown', () => {
-            this._applyPlacement(this._lastPlacement);
+            if (this._placeTimer)
+                GLib.source_remove(this._placeTimer);
+            this._placeTimer = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                this._placeTimer = 0;
+                this._applyPlacement(this._lastPlacement);
+                return GLib.SOURCE_REMOVE;
+            });
         }));
         this._winSignals.push(win.connect('unmanaged', () => {
             this._disconnectTrackedWindow();
@@ -358,18 +327,26 @@ export default class ClipRuneBridgeExtension extends Extension {
 
     _transferMime(mime, maxBytes) {
         return new Promise((resolve) => {
-            const bounded = new BoundedOutputStream(maxBytes);
+            const mem = Gio.MemoryOutputStream.new_resizable();
             this._selection.transfer_async(
                 Meta.SelectionType.SELECTION_CLIPBOARD,
                 mime,
-                maxBytes + 1,
-                bounded,
+                maxBytes,
+                mem,
                 this._cancellable,
                 (sel, res) => {
                     try {
                         sel.transfer_finish(res);
-                        resolve(bounded.takeBytes());
-                    } catch (_e) {
+                        mem.close(null);
+                        const gbytes = mem.steal_as_bytes();
+                        if (!gbytes) {
+                            resolve(null);
+                            return;
+                        }
+                        const arr = gbytes.toArray();
+                        resolve(arr.length <= maxBytes ? arr : null);
+                    } catch (err) {
+                        console.error('[ClipRune] transfer_async failed:', mime, err);
                         resolve(null);
                     }
                 }
