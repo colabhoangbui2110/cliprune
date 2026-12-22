@@ -1,4 +1,6 @@
-use crate::classify::ClipKind;
+use std::collections::HashSet;
+
+use crate::classify::{ClipKind, sha256_hex};
 use crate::store::{
     AutoPasteMode, Clip, ClipQuery, DockEdge, LayoutKind, NewClip, Pinboard, QueryTab, Settings,
     Store, StoreError, ThemeMode,
@@ -23,12 +25,55 @@ impl BridgeStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MergeSeparator {
+    #[default]
+    Newline,
+    BlankLine,
+    Comma,
+    Space,
+}
+
+impl MergeSeparator {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Newline => "\n",
+            Self::BlankLine => "\n\n",
+            Self::Comma => ", ",
+            Self::Space => " ",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Newline => "Xuống dòng",
+            Self::BlankLine => "Dòng trống",
+            Self::Comma => "Dấu phẩy",
+            Self::Space => "Khoảng trắng",
+        }
+    }
+
+    pub fn next(&self) -> Self {
+        match self {
+            Self::Newline => Self::BlankLine,
+            Self::BlankLine => Self::Comma,
+            Self::Comma => Self::Space,
+            Self::Space => Self::Newline,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiEffect {
     CopyAndHide {
         clip: Clip,
         plain_text: bool,
         pop_stack_pos: Option<i64>,
+        show_generation: u64,
+    },
+    CopyMergedAndHide {
+        text: String,
+        hash: String,
         show_generation: u64,
     },
     CopyText(String),
@@ -62,6 +107,7 @@ pub enum ActionKey {
     CtrlP,
     CtrlS,
     CtrlShiftS,
+    ToggleMultiSelect,
     OpenSettings,
     Delete,
     Escape,
@@ -86,6 +132,9 @@ pub struct AppState {
     pub pin_picker_open: bool,
     pub confirm_clear_history: bool,
     pub stack_recording: bool,
+    pub selected_clip_ids: Vec<i64>,
+    pub revealed_clip_ids: HashSet<i64>,
+    pub merge_separator: MergeSeparator,
     pub new_pinboard_draft: String,
     pub bridge_status: BridgeStatus,
     pub ydotool_ok: bool,
@@ -119,6 +168,9 @@ impl AppState {
             pin_picker_open: false,
             confirm_clear_history: false,
             stack_recording: false,
+            selected_clip_ids: Vec::new(),
+            revealed_clip_ids: HashSet::new(),
+            merge_separator: MergeSeparator::default(),
             new_pinboard_draft: String::new(),
             bridge_status,
             ydotool_ok,
@@ -218,6 +270,98 @@ impl AppState {
         self.reorder_selected_stack(delta);
     }
 
+    pub fn is_revealed(&self, clip_id: i64) -> bool {
+        self.revealed_clip_ids.contains(&clip_id)
+    }
+
+    pub fn toggle_reveal(&mut self, clip_id: i64) {
+        if !self.revealed_clip_ids.remove(&clip_id) {
+            self.revealed_clip_ids.insert(clip_id);
+        }
+    }
+
+    pub fn set_auto_mask(&mut self, enabled: bool) {
+        self.settings.auto_mask = enabled;
+        self.revealed_clip_ids.clear();
+        let _ = self.store.save_settings(&self.settings);
+    }
+
+    pub fn toggle_multi_select(&mut self, clip_id: i64, now_ms: i64) {
+        if let Some(pos) = self.selected_clip_ids.iter().position(|&id| id == clip_id) {
+            self.selected_clip_ids.remove(pos);
+            return;
+        }
+        let clip_opt = self
+            .clips
+            .iter()
+            .find(|c| c.id == clip_id)
+            .cloned()
+            .or_else(|| self.store.get_clip(clip_id).ok().flatten());
+        let Some(clip) = clip_opt else {
+            return;
+        };
+        if clip.kind == ClipKind::Image
+            || clip
+                .text_content
+                .as_deref()
+                .is_none_or(|t| t.is_empty())
+        {
+            self.set_toast("Chỉ gộp được thẻ văn bản/code/link/file", now_ms);
+            return;
+        }
+        self.selected_clip_ids.push(clip_id);
+    }
+
+    pub fn toggle_multi_select_at(&mut self, index: usize, now_ms: i64) {
+        if let Some(id) = self.clips.get(index).map(|c| c.id) {
+            self.toggle_multi_select(id, now_ms);
+        }
+    }
+
+    pub fn multi_select_order(&self, clip_id: i64) -> Option<usize> {
+        self.selected_clip_ids
+            .iter()
+            .position(|&id| id == clip_id)
+            .map(|p| p + 1)
+    }
+
+    pub fn clear_multi_select(&mut self) {
+        self.selected_clip_ids.clear();
+    }
+
+    pub fn cycle_merge_separator(&mut self) {
+        self.merge_separator = self.merge_separator.next();
+    }
+
+    pub fn copy_multi_selected(&mut self, now_ms: i64) -> Vec<UiEffect> {
+        let mut parts = Vec::with_capacity(self.selected_clip_ids.len());
+        for &id in &self.selected_clip_ids {
+            if let Ok(Some(clip)) = self.store.get_clip(id)
+                && clip.kind != ClipKind::Image
+                && let Some(text) = clip.text_content
+                && !text.is_empty()
+            {
+                parts.push(text);
+            }
+        }
+        self.selected_clip_ids.clear();
+        if parts.is_empty() {
+            return Vec::new();
+        }
+        let count = parts.len();
+        let merged = parts.join(self.merge_separator.as_str());
+        let hash = sha256_hex(merged.as_bytes());
+        self.visible = false;
+        self.quick_look = false;
+        self.search_focused = false;
+        self.set_toast(format!("Đã copy gộp {count} thẻ"), now_ms);
+        vec![UiEffect::CopyMergedAndHide {
+            text: merged,
+            hash,
+            show_generation: self.show_generation,
+        }]
+    }
+
     pub fn delete_clip_at(&mut self, index: usize, now_ms: i64) {
         if index >= self.clips.len() {
             return;
@@ -301,6 +445,8 @@ impl AppState {
         self.pin_picker_open = false;
         self.confirm_clear_history = false;
         self.quick_look = false;
+        self.selected_clip_ids.clear();
+        self.revealed_clip_ids.clear();
         vec![self.placement_effect(), UiEffect::HidePanel]
     }
 
@@ -412,6 +558,10 @@ impl AppState {
                 self.toggle_stack_recording(now_ms);
                 Vec::new()
             }
+            ActionKey::ToggleMultiSelect => {
+                self.toggle_multi_select_at(self.selected_index, now_ms);
+                Vec::new()
+            }
             ActionKey::OpenSettings => {
                 self.settings_open = !self.settings_open;
                 self.confirm_clear_history = false;
@@ -462,6 +612,10 @@ impl AppState {
                     self.quick_look = false;
                     return vec![self.placement_effect()];
                 }
+                if !self.selected_clip_ids.is_empty() {
+                    self.clear_multi_select();
+                    return Vec::new();
+                }
                 if !self.search.is_empty() {
                     self.search_focused = false;
                     self.set_search(String::new());
@@ -473,6 +627,9 @@ impl AppState {
     }
 
     fn activate_primary(&mut self, plain_text: bool, now_ms: i64) -> Vec<UiEffect> {
+        if !self.selected_clip_ids.is_empty() {
+            return self.copy_multi_selected(now_ms);
+        }
         if self.tab == QueryTab::Stack {
             // In Stack tab, Enter / Shift+Enter always pop the FIFO head (#1).
             return self.pop_next_stack(plain_text, now_ms);
@@ -665,6 +822,7 @@ impl AppState {
                 self.set_toast("Đã bỏ ghim", now_ms);
             }
             QueryTab::History => {
+                self.selected_clip_ids.retain(|&id| id != clip.id);
                 let _ = self.store.delete_clip(clip.id);
                 let _ = self.refresh();
                 self.set_toast("Đã xóa clip", now_ms);

@@ -10,7 +10,8 @@ use rune::{
 };
 
 use crate::classify::{
-    ClipKind, format_bytes, parse_color_rgba, parse_file_uris, sha256_hex, truncate_chars,
+    ClipKind, format_bytes, is_sensitive_text, mask_sensitive_text, parse_color_rgba,
+    parse_file_uris, sha256_hex, source_display_name, truncate_chars,
 };
 use crate::state::{ActionKey, AppState, UiEffect};
 use crate::store::{AutoPasteMode, Clip, DockEdge, LayoutKind, NewClip, QueryTab, ThemeMode};
@@ -31,6 +32,9 @@ pub struct UiModel {
     pub images: RefCell<HashMap<String, Image>>,
     pub effect_sink: Option<Arc<dyn Fn(UiEffect) + Send + Sync>>,
     pub copy_sink: Option<Arc<dyn Fn(&Clip, bool, &mut Tx) + Send + Sync>>,
+    pub copy_merged_sink: Option<Arc<dyn Fn(&str, &str, &mut Tx) + Send + Sync>>,
+    pub autostart_enabled: bool,
+    pub autostart_toggle: Option<Arc<dyn Fn(bool) -> Result<bool, String> + Send + Sync>>,
     pub shortcut_cmd: String,
     pub last_error: Option<String>,
     pub ydotool_status: String,
@@ -91,6 +95,9 @@ impl UiModel {
             images: RefCell::new(HashMap::new()),
             effect_sink: None,
             copy_sink: None,
+            copy_merged_sink: None,
+            autostart_enabled: false,
+            autostart_toggle: None,
             shortcut_cmd,
             last_error: None,
             ydotool_status,
@@ -113,6 +120,17 @@ impl UiModel {
                 && let Some(ref copy_fn) = self.copy_sink
             {
                 copy_fn(clip, plain_text, tx);
+            } else if let UiEffect::CopyMergedAndHide {
+                ref text,
+                ref hash,
+                ..
+            } = effect
+            {
+                if let Some(ref copy_fn) = self.copy_merged_sink {
+                    copy_fn(text, hash, tx);
+                } else {
+                    tx.copy(text.clone());
+                }
             } else if let UiEffect::CopyText(ref value) = effect {
                 tx.copy(value.clone());
             } else if matches!(effect, UiEffect::FocusSearch) {
@@ -260,6 +278,17 @@ fn relative_time(copied_at_ms: i64, now: i64) -> String {
     }
 }
 
+fn display_text_for_clip(s: &UiModel, clip: &Clip) -> (String, bool) {
+    let raw = clip.text_content.as_deref().unwrap_or("");
+    if s.app.settings.auto_mask && is_sensitive_text(raw) {
+        if s.app.is_revealed(clip.id) {
+            return (raw.to_string(), false);
+        }
+        return (mask_sensitive_text(raw), true);
+    }
+    (raw.to_string(), false)
+}
+
 fn preview_snippet(raw: &str, max_lines: usize, max_chars: usize) -> String {
     let lines: Vec<&str> = raw.lines().collect();
     let line_truncated = lines.len() > max_lines;
@@ -361,29 +390,29 @@ fn card_body_preview(s: &UiModel, clip: &Clip, p: Palette, compact: bool) -> El 
                 )
         }
         ClipKind::Code => {
-            let raw = clip.text_content.as_deref().unwrap_or("");
+            let (shown, is_masked) = display_text_for_clip(s, clip);
             let snippet = preview_snippet(
-                raw,
+                &shown,
                 if compact { 4 } else { 7 },
                 if compact { 92 } else { 170 },
             );
             text(snippet)
                 .font(mono_font)
                 .wrap()
-                .color(p.code_fg)
+                .color(if is_masked { p.muted } else { p.code_fg })
                 .grow(1.0)
         }
         ClipKind::Text => {
-            let raw = clip.text_content.as_deref().unwrap_or("");
+            let (shown, is_masked) = display_text_for_clip(s, clip);
             let snippet = preview_snippet(
-                raw,
+                &shown,
                 if compact { 4 } else { 7 },
                 if compact { 86 } else { 155 },
             );
             text(snippet)
                 .font(body_font)
                 .wrap()
-                .color(p.text)
+                .color(if is_masked { p.muted } else { p.text })
                 .grow(1.0)
         }
     }
@@ -781,6 +810,62 @@ fn filter_chips(s: &UiModel, p: Palette) -> El {
 }
 
 fn context_subbar(s: &UiModel, p: Palette, compact: bool) -> El {
+    if !s.app.selected_clip_ids.is_empty() {
+        let n = s.app.selected_clip_ids.len();
+        let left = row()
+            .gap(6.0)
+            .center_y()
+            .child(
+                row()
+                    .key("multi-copy-btn")
+                    .role("button")
+                    .label(format!("Copy gộp {n} thẻ"))
+                    .h(24.0)
+                    .px(10.0)
+                    .center()
+                    .radius(999.0)
+                    .fill(p.success)
+                    .hover_fill(p.success)
+                    .on_press(|m: &mut UiModel, tx: &mut Tx| {
+                        let fx = m.app.copy_multi_selected(now_ms());
+                        m.emit_effects(fx, tx);
+                    })
+                    .child(
+                        text(format!("Copy gộp {n} thẻ ↵"))
+                            .font(TextStyle::new(11.5, 600.0))
+                            .color(Color::WHITE),
+                    ),
+            )
+            .child(
+                pill_button_h(
+                    "multi-sep-btn",
+                    format!("Ngăn: {}", s.app.merge_separator.label()),
+                    false,
+                    p.accent,
+                    p,
+                    24.0,
+                    11.0,
+                )
+                .on_press(|m: &mut UiModel| m.app.cycle_merge_separator()),
+            )
+            .child(
+                pill_button_h("multi-clear-btn", "Bỏ chọn", false, p.danger, p, 24.0, 11.0)
+                    .on_press(|m: &mut UiModel| m.app.clear_multi_select()),
+            );
+        let hint = if compact {
+            "Enter: Gộp · Esc: Hủy"
+        } else {
+            "Chọn nhiều thẻ theo thứ tự · Enter: Copy gộp · Ctrl+M: Chọn/bỏ · Esc: Hủy"
+        };
+        return row()
+            .w_full()
+            .h(26.0)
+            .justify_between()
+            .center_y()
+            .child(left)
+            .child(text(hint).font(TextStyle::new(11.0, 400.0)).color(p.muted));
+    }
+
     if s.app.tab == QueryTab::Stack {
         let rec_label = if s.app.stack_recording {
             "● Đang tự gom"
@@ -897,6 +982,8 @@ fn context_subbar(s: &UiModel, p: Palette, compact: bool) -> El {
 
 fn clip_card(s: &UiModel, idx: usize, clip: &Clip, p: Palette, mode: CardMode, now: i64) -> El {
     let selected = idx == s.app.selected_index;
+    let multi_order = s.app.multi_select_order(clip.id);
+    let clip_id = clip.id;
     let compact = mode != CardMode::Wide;
     let hc = kind_color(clip.kind);
     let slot_badge = if idx < 9 {
@@ -904,13 +991,16 @@ fn clip_card(s: &UiModel, idx: usize, clip: &Clip, p: Palette, mode: CardMode, n
     } else {
         String::new()
     };
-    let app_badge = clip
-        .source_app
+    let src_name =
+        source_display_name(clip.source_app.as_deref(), clip.source_app_id.as_deref());
+    let is_sensitive = clip
+        .text_content
         .as_deref()
-        .map(|a| truncate_chars(a, 12))
-        .unwrap_or_default();
-    let base_title = if !app_badge.is_empty() {
-        format!("{} · {}", clip.kind.label(), app_badge)
+        .is_some_and(is_sensitive_text);
+    let is_masked =
+        s.app.settings.auto_mask && is_sensitive && !s.app.is_revealed(clip.id);
+    let base_title = if is_masked {
+        format!("🔒 {}", clip.kind.label())
     } else {
         clip.kind.label().to_string()
     };
@@ -981,17 +1071,60 @@ fn clip_card(s: &UiModel, idx: usize, clip: &Clip, p: Palette, mode: CardMode, n
             }),
     );
 
+    let select_badge = row()
+        .key(format!("card-select-{idx}"))
+        .role("button")
+        .label(if let Some(n) = multi_order {
+            format!("Bỏ chọn thẻ {n}")
+        } else {
+            "Chọn để copy gộp".to_string()
+        })
+        .size(18.0, 18.0)
+        .center()
+        .radius(4.5)
+        .fill(if multi_order.is_some() {
+            Color::WHITE
+        } else {
+            rgba(0.0, 0.0, 0.0, 0.18)
+        })
+        .border(
+            1.0,
+            if multi_order.is_some() {
+                Color::WHITE
+            } else {
+                rgba(1.0, 1.0, 1.0, 0.55)
+            },
+        )
+        .on_press(move |m: &mut UiModel| {
+            m.app.toggle_multi_select(clip_id, now_ms());
+        })
+        .child(
+            text(
+                multi_order
+                    .map(|n| n.to_string())
+                    .unwrap_or_default(),
+            )
+            .font(TextStyle::new(10.5, 700.0))
+            .color(hc),
+        );
+
     let header = row()
         .w_full()
         .h(if compact { 28.0 } else { 30.0 })
-        .px(10.0)
+        .px(9.0)
         .justify_between()
         .center_y()
         .fill(hc)
         .child(
-            text(header_title)
-                .font(TextStyle::new(if compact { 11.5 } else { 12.0 }, 600.0))
-                .color(Color::WHITE),
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(select_badge)
+                .child(
+                    text(header_title)
+                        .font(TextStyle::new(if compact { 11.5 } else { 12.0 }, 600.0))
+                        .color(Color::WHITE),
+                ),
         )
         .child(
             text(slot_badge)
@@ -999,11 +1132,12 @@ fn clip_card(s: &UiModel, idx: usize, clip: &Clip, p: Palette, mode: CardMode, n
                 .color(rgba(1.0, 1.0, 1.0, 0.88)),
         );
 
-    let body = col()
+    let mut body = col()
         .w_full()
         .grow(1.0)
         .px(10.0)
-        .py(8.0)
+        .py(7.0)
+        .gap(5.0)
         .role("button")
         .label(format!("Copy clip {}", idx + 1))
         .on_press(move |m: &mut UiModel, tx: &mut Tx| {
@@ -1011,6 +1145,19 @@ fn clip_card(s: &UiModel, idx: usize, clip: &Clip, p: Palette, mode: CardMode, n
             m.emit_effects(fx, tx);
         })
         .child(card_body_preview(s, clip, p, compact));
+    if let Some(ref src) = src_name {
+        body = body.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(4.0)
+                .child(
+                    text(format!("Nguồn: {}", truncate_chars(src, 22)))
+                        .font(TextStyle::new(if compact { 9.5 } else { 10.0 }, 500.0))
+                        .color(p.muted),
+                ),
+        );
+    }
 
     let footer = row()
         .w_full()
@@ -1038,8 +1185,18 @@ fn clip_card(s: &UiModel, idx: usize, clip: &Clip, p: Palette, mode: CardMode, n
         .clip_rounded(radius::LG)
         .fill(p.card)
         .border(
-            if selected { 2.0 } else { 1.0 },
-            if selected { p.accent } else { p.border },
+            if multi_order.is_some() || selected {
+                2.0
+            } else {
+                1.0
+            },
+            if multi_order.is_some() {
+                p.success
+            } else if selected {
+                p.accent
+            } else {
+                p.border
+            },
         )
         .motion(motion::SNAPPY)
         .child(header)
@@ -1049,7 +1206,7 @@ fn clip_card(s: &UiModel, idx: usize, clip: &Clip, p: Palette, mode: CardMode, n
     match mode {
         CardMode::Wide => card.w(276.0).h_full().max_h(244.0),
         CardMode::Compact => card.w(248.0).h_full().max_h(232.0),
-        CardMode::Sidebar => card.w_full().h(152.0),
+        CardMode::Sidebar => card.w_full().h(166.0),
     }
 }
 
@@ -1174,7 +1331,13 @@ fn preview_pane(s: &UiModel, p: Palette, now: i64, is_quick_look: bool) -> El {
     };
 
     let idx = s.app.selected_index;
+    let clip_id = clip.id;
     let hc = kind_color(clip.kind);
+    let is_sensitive = clip
+        .text_content
+        .as_deref()
+        .is_some_and(is_sensitive_text);
+    let (display_text, is_masked) = display_text_for_clip(s, clip);
     let full_body: El = match clip.kind {
         ClipKind::Image => {
             let mut box_el = el()
@@ -1221,20 +1384,20 @@ fn preview_pane(s: &UiModel, p: Palette, now: i64, is_quick_look: bool) -> El {
             .w_full()
             .scroll(ScrollSpec::default())
             .child(
-                text(clip.text_content.as_deref().unwrap_or(""))
+                text(display_text)
                     .font(TextStyle::new(12.5, 400.0).mono().lh(18.5))
                     .wrap()
-                    .color(p.code_fg),
+                    .color(if is_masked { p.muted } else { p.code_fg }),
             ),
         _ => col()
             .grow(1.0)
             .w_full()
             .scroll(ScrollSpec::default())
             .child(
-                text(clip.text_content.as_deref().unwrap_or(""))
+                text(display_text)
                     .font(TextStyle::new(13.5, 400.0).lh(20.5))
                     .wrap()
-                    .color(p.text),
+                    .color(if is_masked { p.muted } else { p.text }),
             ),
     };
 
@@ -1247,15 +1410,26 @@ fn preview_pane(s: &UiModel, p: Palette, now: i64, is_quick_look: bool) -> El {
         .border(1.0, p.border)
         .child(full_body);
 
-    let meta_line = match clip.source_app.as_deref() {
-        Some(app) => format!(
-            "{} · {} · {}",
+    let src_name =
+        source_display_name(clip.source_app.as_deref(), clip.source_app_id.as_deref());
+    let meta_line = match (&src_name, clip.source_app_id.as_deref()) {
+        (Some(app), Some(id)) if !id.trim().is_empty() && !id.eq_ignore_ascii_case(app) => {
+            format!(
+                "{} · Nguồn: {} ({}) · {}",
+                clip.kind.label(),
+                app,
+                id,
+                relative_time(clip.copied_at, now)
+            )
+        }
+        (Some(app), _) => format!(
+            "{} · Nguồn: {} · {}",
             clip.kind.label(),
             app,
             relative_time(clip.copied_at, now)
         ),
-        None => format!(
-            "{} · {}",
+        (None, _) => format!(
+            "{} · Nguồn: không rõ · {}",
             clip.kind.label(),
             relative_time(clip.copied_at, now)
         ),
@@ -1341,13 +1515,27 @@ fn preview_pane(s: &UiModel, p: Palette, now: i64, is_quick_look: bool) -> El {
         );
 
     let mut header_right = row()
-        .gap(8.0)
-        .center_y()
-        .child(
-            text(&clip.preview_meta)
-                .font(TextStyle::new(10.5, 400.0))
-                .color(p.muted),
+        .gap(6.0)
+        .center_y();
+    if is_sensitive && s.app.settings.auto_mask {
+        header_right = header_right.child(
+            pill_button_h(
+                "preview-reveal-toggle",
+                if is_masked { "🔒 Hiện" } else { "Che lại" },
+                !is_masked,
+                p.accent,
+                p,
+                22.0,
+                10.5,
+            )
+            .on_press(move |m: &mut UiModel| m.app.toggle_reveal(clip_id)),
         );
+    }
+    header_right = header_right.child(
+        text(&clip.preview_meta)
+            .font(TextStyle::new(10.5, 400.0))
+            .color(p.muted),
+    );
     if is_quick_look {
         header_right = header_right.child(
             el().key("quick-look-close")
@@ -1404,15 +1592,19 @@ fn layout_spotlight(s: &UiModel, p: Palette, now: i64) -> El {
             .scroll(ScrollSpec::default())
             .children(s.app.clips.iter().enumerate().map(|(i, c)| {
                 let selected = i == s.app.selected_index;
+                let multi_order = s.app.multi_select_order(c.id);
+                let clip_id = c.id;
+                let (shown, is_masked) = display_text_for_clip(s, c);
                 let title = match c.kind {
                     ClipKind::Image | ClipKind::File => c.preview_meta.clone(),
-                    _ => truncate_chars(
-                        &c.text_content
-                            .as_deref()
-                            .unwrap_or("")
-                            .replace('\n', " "),
-                        34,
-                    ),
+                    _ => {
+                        let line = truncate_chars(&shown.replace('\n', " "), 28);
+                        if is_masked {
+                            format!("🔒 {line}")
+                        } else {
+                            line
+                        }
+                    }
                 };
                 let pin_dots = row().gap(2.5).center_y().children(
                     c.pinboard_ids
@@ -1425,15 +1617,20 @@ fn layout_spotlight(s: &UiModel, p: Palette, now: i64) -> El {
                                 .fill(hex_or(&pb.color, p.accent))
                         }),
                 );
+                let src_short = source_display_name(
+                    c.source_app.as_deref(),
+                    c.source_app_id.as_deref(),
+                )
+                .map(|a| truncate_chars(&a, 10));
                 let right_meta = if s.app.tab == QueryTab::Stack {
                     format!("#{}", i + 1)
                 } else if i < 9 {
-                    format!("Alt+{}", i + 1)
+                    match src_short {
+                        Some(src) => format!("{src} · Alt+{}", i + 1),
+                        None => format!("Alt+{}", i + 1),
+                    }
                 } else {
-                    c.source_app
-                        .as_deref()
-                        .map(|a| truncate_chars(a, 10))
-                        .unwrap_or_else(|| relative_time(c.copied_at, now))
+                    src_short.unwrap_or_else(|| relative_time(c.copied_at, now))
                 };
                 row()
                     .key(format!("sp-row-{i}"))
@@ -1452,7 +1649,9 @@ fn layout_spotlight(s: &UiModel, p: Palette, now: i64) -> El {
                     .hover_fill(if selected { p.accent_soft } else { p.pill })
                     .border(
                         1.0,
-                        if selected {
+                        if multi_order.is_some() {
+                            p.success
+                        } else if selected {
                             p.accent
                         } else {
                             Color::TRANSPARENT
@@ -1468,6 +1667,44 @@ fn layout_spotlight(s: &UiModel, p: Palette, now: i64) -> El {
                             .gap(8.0)
                             .center_y()
                             .grow(1.0)
+                            .child(
+                                row()
+                                    .key(format!("sp-select-{i}"))
+                                    .role("button")
+                                    .label(if let Some(n) = multi_order {
+                                        format!("Bỏ chọn mục {n}")
+                                    } else {
+                                        "Chọn để copy gộp".to_string()
+                                    })
+                                    .size(18.0, 18.0)
+                                    .center()
+                                    .radius(4.5)
+                                    .fill(if multi_order.is_some() {
+                                        p.success
+                                    } else {
+                                        Color::TRANSPARENT
+                                    })
+                                    .border(
+                                        1.0,
+                                        if multi_order.is_some() {
+                                            p.success
+                                        } else {
+                                            p.border_strong
+                                        },
+                                    )
+                                    .on_press(move |m: &mut UiModel| {
+                                        m.app.toggle_multi_select(clip_id, now_ms());
+                                    })
+                                    .child(
+                                        text(
+                                            multi_order
+                                                .map(|n| n.to_string())
+                                                .unwrap_or_default(),
+                                        )
+                                        .font(TextStyle::new(10.0, 700.0))
+                                        .color(Color::WHITE),
+                                    ),
+                            )
                             .child(el().size(9.0, 9.0).radius(4.5).fill(kind_color(c.kind)))
                             .child(
                                 text(title)
@@ -2021,7 +2258,7 @@ fn settings_modal(s: &UiModel, p: Palette) -> El {
         .w_full()
         .grow(1.0)
         .scroll(ScrollSpec::default())
-        .gap(11.0)
+        .gap(9.0)
         .child(
             col()
                 .gap(5.0)
@@ -2067,6 +2304,91 @@ fn settings_modal(s: &UiModel, p: Palette) -> El {
                         .color(p.muted),
                 )
                 .child(auto_paste_row),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(16.0)
+                .justify_between()
+                .center_y()
+                .child(
+                    row()
+                        .grow(1.0)
+                        .justify_between()
+                        .center_y()
+                        .child(
+                            text("Khởi động cùng máy")
+                                .font(TextStyle::new(12.0, 600.0))
+                                .color(p.muted),
+                        )
+                        .child(
+                            pill_button(
+                                "autostart-toggle",
+                                if s.autostart_enabled {
+                                    "Đang bật"
+                                } else {
+                                    "Đang tắt"
+                                },
+                                s.autostart_enabled,
+                                p.success,
+                                p,
+                            )
+                            .on_press(|m: &mut UiModel| {
+                                let target = !m.autostart_enabled;
+                                if let Some(ref toggle_fn) = m.autostart_toggle {
+                                    match toggle_fn(target) {
+                                        Ok(actual) => {
+                                            m.autostart_enabled = actual;
+                                            m.app.set_toast(
+                                                if actual {
+                                                    "Đã bật tự khởi động cùng máy"
+                                                } else {
+                                                    "Đã tắt tự khởi động cùng máy"
+                                                },
+                                                now_ms(),
+                                            );
+                                        }
+                                        Err(err) => {
+                                            m.app.set_toast(
+                                                format!("Lỗi autostart: {err}"),
+                                                now_ms(),
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    m.autostart_enabled = target;
+                                }
+                            }),
+                        ),
+                )
+                .child(
+                    row()
+                        .grow(1.0)
+                        .justify_between()
+                        .center_y()
+                        .child(
+                            text("Tự động che nhạy cảm")
+                                .font(TextStyle::new(12.0, 600.0))
+                                .color(p.muted),
+                        )
+                        .child(
+                            pill_button(
+                                "auto-mask-toggle",
+                                if s.app.settings.auto_mask {
+                                    "Đang bật"
+                                } else {
+                                    "Đang tắt"
+                                },
+                                s.app.settings.auto_mask,
+                                p.success,
+                                p,
+                            )
+                            .on_press(|m: &mut UiModel| {
+                                let next = !m.app.settings.auto_mask;
+                                m.app.set_auto_mask(next);
+                            }),
+                        ),
+                ),
         )
         .child(
             row()
@@ -2137,7 +2459,7 @@ fn settings_modal(s: &UiModel, p: Palette) -> El {
         .key("settings-modal")
         .w(640.0)
         .h_full()
-        .max_h(496.0)
+        .max_h(532.0)
         .padding(16.0)
         .gap(12.0)
         .radius(16.0)
@@ -2489,6 +2811,7 @@ pub fn handle_key_event(s: &mut UiModel, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Delete => Some(ActionKey::Delete),
         Key::Command(' ') => Some(ActionKey::CtrlSpace),
         Key::Command('p') => Some(ActionKey::CtrlP),
+        Key::Command('m') => Some(ActionKey::ToggleMultiSelect),
         Key::Command('s') if ev.mods.shift => Some(ActionKey::CtrlShiftS),
         Key::Command('s') => Some(ActionKey::CtrlS),
         Key::Command('k') | Key::Command(',') => Some(ActionKey::OpenSettings),
@@ -2563,6 +2886,19 @@ pub fn seed_demo_data(s: &mut UiModel) {
             source_app_id: None,
             preview_meta: "#F97316".into(),
             copied_at: now - 300_000,
+        },
+        NewClip {
+            hash: sha256_hex(b"OPENAI_API_KEY=sk-proj-demo1234567890abcdef"),
+            kind: ClipKind::Text,
+            text_content: Some("OPENAI_API_KEY=sk-proj-demo1234567890abcdef".into()),
+            html_content: None,
+            image_bytes: None,
+            image_width: None,
+            image_height: None,
+            source_app: Some("Terminal".into()),
+            source_app_id: Some("org.gnome.Terminal.desktop".into()),
+            preview_meta: "43 ký tự".into(),
+            copied_at: now - 450_000,
         },
         NewClip {
             hash: sha256_hex(b"file:///home/user/B%C3%A1o%20c%C3%A1o.pdf"),
@@ -2696,6 +3032,14 @@ fn scene_pinboard_empty(s: &mut UiModel) {
     }
 }
 
+fn scene_multi_select(s: &mut UiModel) {
+    seed_demo_data(s);
+    s.app.set_layout(LayoutKind::BottomStrip);
+    s.app.set_theme(ThemeMode::Dark);
+    s.app.toggle_multi_select_at(0, now_ms());
+    s.app.toggle_multi_select_at(1, now_ms());
+}
+
 pub fn build_demo_scenes() -> &'static [(&'static str, fn(&mut UiModel))] {
     &[
         ("layout-a-dark", scene_layout_a_dark),
@@ -2711,5 +3055,6 @@ pub fn build_demo_scenes() -> &'static [(&'static str, fn(&mut UiModel))] {
         ("stack", scene_stack),
         ("empty", scene_empty),
         ("pinboard-empty", scene_pinboard_empty),
+        ("multi-select", scene_multi_select),
     ]
 }

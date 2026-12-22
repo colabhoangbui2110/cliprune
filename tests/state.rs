@@ -384,3 +384,71 @@ fn vertical_floating_dock_uses_up_down_navigation_and_emits_dock_edge() {
     st.handle_key(ActionKey::Up, 12);
     assert_eq!(st.selected_index, 0);
 }
+
+#[test]
+fn multi_select_preserves_order_cycles_separator_merges_and_esc_clears() {
+    let (_tmp, mut st) = make_state("multi");
+    st.on_ingest(new_text("alpha", 1), 1).unwrap();
+    st.on_ingest(new_text("beta", 2), 2).unwrap();
+    st.on_ingest(
+        NewClip {
+            hash: sha256_hex(b"img-bytes"),
+            kind: ClipKind::Image,
+            text_content: None,
+            html_content: None,
+            image_bytes: Some(vec![0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]),
+            image_width: Some(10),
+            image_height: Some(10),
+            source_app: Some("Flameshot".into()),
+            source_app_id: None,
+            preview_meta: "10×10".into(),
+            copied_at: 3,
+        },
+        3,
+    )
+    .unwrap();
+
+    let id_img = st.clips.iter().find(|c| c.kind == ClipKind::Image).unwrap().id;
+    let id_alpha = st.clips.iter().find(|c| c.text_content.as_deref() == Some("alpha")).unwrap().id;
+    let id_beta = st.clips.iter().find(|c| c.text_content.as_deref() == Some("beta")).unwrap().id;
+
+    // Images cannot be merged into text.
+    st.toggle_multi_select(id_img, 10);
+    assert!(st.selected_clip_ids.is_empty());
+    assert!(st.toast.is_some());
+
+    // Selection order is preserved (beta first, then alpha).
+    st.toggle_multi_select(id_beta, 11);
+    st.toggle_multi_select(id_alpha, 12);
+    assert_eq!(st.multi_select_order(id_beta), Some(1));
+    assert_eq!(st.multi_select_order(id_alpha), Some(2));
+
+    // Escape clears selection before hiding.
+    let fx_esc = st.handle_key(ActionKey::Escape, 13);
+    assert!(fx_esc.is_empty());
+    assert!(st.selected_clip_ids.is_empty());
+
+    // Re-select, cycle separator to Comma, merge via Enter.
+    st.toggle_multi_select(id_beta, 14);
+    st.toggle_multi_select(id_alpha, 15);
+    st.cycle_merge_separator(); // BlankLine
+    st.cycle_merge_separator(); // Comma
+    let fx = st.handle_key(ActionKey::Enter, 16);
+    assert!(matches!(
+        &fx[0],
+        UiEffect::CopyMergedAndHide { text, .. } if text == "beta, alpha"
+    ));
+    assert!(st.selected_clip_ids.is_empty());
+}
+
+#[test]
+fn auto_mask_and_reveal_reset_on_hide() {
+    let (_tmp, mut st) = make_state("mask-reveal");
+    assert!(st.settings.auto_mask);
+    st.toggle_reveal(42);
+    assert!(st.is_revealed(42));
+    st.on_hide();
+    assert!(!st.is_revealed(42));
+    st.set_auto_mask(false);
+    assert!(!st.settings.auto_mask);
+}

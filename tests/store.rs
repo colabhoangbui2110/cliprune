@@ -246,6 +246,7 @@ fn settings_round_trip() {
         theme: ThemeMode::Light,
         max_history: 1000,
         auto_paste: AutoPasteMode::Ydotool,
+        auto_mask: false,
         paused: true,
     };
     store.save_settings(&custom).unwrap();
@@ -253,4 +254,15 @@ fn settings_round_trip() {
 
     let reopened = Store::open(&tmp.0).unwrap();
     assert_eq!(reopened.load_settings().unwrap(), custom);
+
+    // Verify get_clip returns None for missing ID and Some with pinboard_ids for existing ID.
+    assert!(reopened.get_clip(99999).unwrap().is_none());
+    let (saved, _) = reopened
+        .insert_or_bump_clip(text_clip("lookup-me", 10, Some("VS Code")))
+        .unwrap();
+    let board = reopened.list_pinboards().unwrap()[0].id;
+    reopened.set_clip_pinboard(saved.id, board, true, 11).unwrap();
+    let fetched = reopened.get_clip(saved.id).unwrap().unwrap();
+    assert_eq!(fetched.text_content.as_deref(), Some("lookup-me"));
+    assert_eq!(fetched.pinboard_ids, vec![board]);
 }

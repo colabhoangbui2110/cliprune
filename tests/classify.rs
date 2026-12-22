@@ -107,3 +107,35 @@ fn clip_kind_round_trips_strings() {
     }
     assert_eq!(ClipKind::from_str_lossy("unknown"), ClipKind::Text);
 }
+
+#[test]
+fn detects_and_masks_sensitive_text_and_formats_source() {
+    use cliprune::classify::{is_sensitive_text, mask_sensitive_text, source_display_name};
+
+    assert!(!is_sensitive_text("hello world from ClipRune"));
+    assert!(!is_sensitive_text("https://github.com/anomalyco/rune"));
+    assert!(is_sensitive_text("OPENAI_API_KEY=sk-proj-1234567890abcdef"));
+    assert!(is_sensitive_text("ghp_1234567890abcdef123456"));
+    assert!(is_sensitive_text("password=supersecret"));
+    assert!(is_sensitive_text("Authorization: Bearer abcdef1234567890"));
+    assert!(is_sensitive_text("-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----"));
+    assert!(is_sensitive_text("4111 1111 1111 1111"));
+    assert!(!is_sensitive_text("4111 1111 1111 1112"));
+
+    let masked_kv = mask_sensitive_text("password=supersecret");
+    assert!(!masked_kv.contains("supersecret"));
+    assert!(masked_kv.contains("••••"));
+
+    let masked_key = mask_sensitive_text("export KEY=sk-proj-1234567890abcdef");
+    assert!(!masked_key.contains("1234567890"));
+
+    assert_eq!(
+        source_display_name(Some("Google Chrome"), Some("google-chrome.desktop")),
+        Some("Google Chrome".into())
+    );
+    assert_eq!(
+        source_display_name(None, Some("code.desktop")),
+        Some("code".into())
+    );
+    assert_eq!(source_display_name(None, None), None);
+}

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod autostart;
 pub mod classify;
 pub mod clipboard;
 pub mod ipc;

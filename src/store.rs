@@ -182,6 +182,7 @@ pub struct Settings {
     pub theme: ThemeMode,
     pub max_history: usize,
     pub auto_paste: AutoPasteMode,
+    pub auto_mask: bool,
     pub paused: bool,
 }
 
@@ -193,6 +194,7 @@ impl Default for Settings {
             theme: ThemeMode::System,
             max_history: 500,
             auto_paste: AutoPasteMode::Off,
+            auto_mask: true,
             paused: false,
         }
     }
@@ -625,9 +627,27 @@ impl Store {
                     || c.source_app
                         .as_deref()
                         .is_some_and(|a| a.to_lowercase().contains(&needle))
+                    || c.source_app_id
+                        .as_deref()
+                        .is_some_and(|a| a.to_lowercase().contains(&needle))
             });
         }
         Ok(clips)
+    }
+
+    pub fn get_clip(&self, clip_id: i64) -> Result<Option<Clip>, StoreError> {
+        let sql = format!("SELECT {CLIP_COLS} FROM clips c WHERE c.id = ?1");
+        let clip = self
+            .conn
+            .query_row(&sql, params![clip_id], |r| row_to_clip(r, None))
+            .optional()?;
+        match clip {
+            Some(mut c) => {
+                c.pinboard_ids = self.load_pinboard_ids(c.id)?;
+                Ok(Some(c))
+            }
+            None => Ok(None),
+        }
     }
 
     pub fn delete_clip(&self, clip_id: i64) -> Result<(), StoreError> {
@@ -895,6 +915,9 @@ impl Store {
         if let Some(v) = self.get_setting_raw("auto_paste")? {
             s.auto_paste = AutoPasteMode::from_str_lossy(&v);
         }
+        if let Some(v) = self.get_setting_raw("auto_mask")? {
+            s.auto_mask = !(v == "false" || v == "0");
+        }
         if let Some(v) = self.get_setting_raw("paused")? {
             s.paused = v == "true" || v == "1";
         }
@@ -907,6 +930,7 @@ impl Store {
         self.set_setting_raw("theme", settings.theme.as_str())?;
         self.set_setting_raw("max_history", &settings.max_history.to_string())?;
         self.set_setting_raw("auto_paste", settings.auto_paste.as_str())?;
+        self.set_setting_raw("auto_mask", if settings.auto_mask { "true" } else { "false" })?;
         self.set_setting_raw("paused", if settings.paused { "true" } else { "false" })?;
         Ok(())
     }

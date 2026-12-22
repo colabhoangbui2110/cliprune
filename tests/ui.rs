@@ -318,3 +318,55 @@ fn floating_dock_edge_selector_updates_edge_and_has_no_drag_handle() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.app.settings.dock_edge, DockEdge::Bottom);
 }
+
+#[test]
+fn multi_select_bar_and_autostart_and_automask_toggles_work() {
+    use cliprune::state::UiEffect;
+    use std::sync::{Arc, Mutex};
+
+    let (_tmp, mut model) = make_model("multi-autostart-ui");
+    let captured: Arc<Mutex<Vec<UiEffect>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_cb = Arc::clone(&captured);
+    model.effect_sink = Some(Arc::new(move |fx| {
+        cap_cb.lock().unwrap().push(fx);
+    }));
+    let autostart_calls: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+    let auto_cb = Arc::clone(&autostart_calls);
+    model.autostart_toggle = Some(Arc::new(move |enabled| {
+        auto_cb.lock().unwrap().push(enabled);
+        Ok(enabled)
+    }));
+
+    let env = Env { system_dark: true, scale: 1.0 };
+    let mut rt = Runtime::new(model, view, (1280.0, 540.0), env);
+    rt.frame(0.0);
+
+    rt.click("card-select-0");
+    rt.frame(1.0 / 60.0);
+    rt.click("card-select-1");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.app.selected_clip_ids.len(), 2);
+    assert!(rt.find("multi-copy-btn").is_some());
+
+    rt.click("multi-sep-btn");
+    rt.frame(1.0 / 60.0);
+    rt.click("multi-copy-btn");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.app.selected_clip_ids.is_empty());
+    assert!(captured.lock().unwrap().iter().any(|e| matches!(
+        e,
+        UiEffect::CopyMergedAndHide { text, .. } if text.contains("\n\n")
+    )));
+
+    rt.click("settings-btn");
+    rt.frame(1.0 / 60.0);
+    rt.click("autostart-toggle");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.autostart_enabled);
+    assert_eq!(*autostart_calls.lock().unwrap(), vec![true]);
+
+    assert!(rt.state.app.settings.auto_mask);
+    rt.click("auto-mask-toggle");
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.app.settings.auto_mask);
+}

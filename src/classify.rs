@@ -299,6 +299,230 @@ pub fn format_bytes(byte_size: usize) -> String {
     }
 }
 
+pub fn source_display_name(source_app: Option<&str>, source_app_id: Option<&str>) -> Option<String> {
+    if let Some(name) = source_app.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(name.to_string());
+    }
+    let id = source_app_id.map(str::trim).filter(|s| !s.is_empty())?;
+    let stripped = id.strip_suffix(".desktop").unwrap_or(id);
+    Some(stripped.to_string())
+}
+
+const SECRET_PREFIXES: &[&str] = &[
+    "sk_live_",
+    "sk_test_",
+    "sk-proj-",
+    "sk-ant-",
+    "sk-",
+    "github_pat_",
+    "ghp_",
+    "gho_",
+    "ghs_",
+    "ghr_",
+    "glpat-",
+    "xoxb-",
+    "xoxp-",
+    "xapp-",
+    "AKIA",
+    "AIza",
+    "ya29.",
+];
+
+const SECRET_KV_KEYS: &[&str] = &[
+    "password",
+    "passwd",
+    "pwd",
+    "secret",
+    "api_key",
+    "apikey",
+    "access_token",
+    "auth_token",
+    "refresh_token",
+    "private_key",
+    "client_secret",
+    "bot_token",
+];
+
+fn is_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '/')
+}
+
+fn luhn_valid(digits: &str) -> bool {
+    let mut sum = 0u32;
+    let mut dbl = false;
+    for b in digits.bytes().rev() {
+        if !b.is_ascii_digit() {
+            return false;
+        }
+        let mut d = (b - b'0') as u32;
+        if dbl {
+            d *= 2;
+            if d > 9 {
+                d -= 9;
+            }
+        }
+        sum += d;
+        dbl = !dbl;
+    }
+    sum.is_multiple_of(10)
+}
+
+fn looks_like_card_number(trimmed: &str) -> bool {
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_digit() || c == ' ' || c == '-')
+    {
+        return false;
+    }
+    let digits: String = trimmed.chars().filter(char::is_ascii_digit).collect();
+    (13..=19).contains(&digits.len()) && luhn_valid(&digits)
+}
+
+fn looks_like_jwt(token: &str) -> bool {
+    if token.len() < 24 || !token.starts_with("eyJ") {
+        return false;
+    }
+    let parts: Vec<&str> = token.split('.').collect();
+    parts.len() == 3 && parts.iter().all(|p| p.len() >= 4 && p.chars().all(is_token_char))
+}
+
+fn is_secret_token(tok: &str) -> bool {
+    let cleaned = tok.trim_matches(|c: char| !is_token_char(c));
+    if looks_like_jwt(cleaned) {
+        return true;
+    }
+    SECRET_PREFIXES.iter().any(|pref| {
+        cleaned
+            .strip_prefix(pref)
+            .is_some_and(|rest| rest.len() >= 12 && rest.chars().all(is_token_char))
+    })
+}
+
+fn split_secret_kv(line: &str) -> Option<(&str, &str)> {
+    let (sep_idx, sep_len) = match (line.find('='), line.find(':')) {
+        (Some(a), Some(b)) => {
+            if a < b {
+                (a, 1)
+            } else {
+                (b, 1)
+            }
+        }
+        (Some(a), None) => (a, 1),
+        (None, Some(b)) => (b, 1),
+        (None, None) => return None,
+    };
+    let lhs = &line[..sep_idx];
+    let rhs = &line[sep_idx + sep_len..];
+    let key_norm = lhs
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\''))
+        .to_ascii_lowercase();
+    let matches_key = SECRET_KV_KEYS
+        .iter()
+        .any(|k| key_norm == *k || key_norm.ends_with(&format!("_{k}")) || key_norm.ends_with(&format!("-{k}")));
+    if !matches_key {
+        return None;
+    }
+    let val_trimmed = rhs.trim().trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';'));
+    if val_trimmed.len() >= 4 {
+        Some((&line[..sep_idx + sep_len], rhs))
+    } else {
+        None
+    }
+}
+
+fn mask_token(tok: &str) -> String {
+    let chars: Vec<char> = tok.chars().collect();
+    if chars.len() <= 6 {
+        return "••••••".to_string();
+    }
+    let head: String = chars.iter().take(4).collect();
+    let tail: String = chars.iter().skip(chars.len() - 2).collect();
+    format!("{head}••••••••{tail}")
+}
+
+fn mask_line(line: &str) -> (String, bool) {
+    let trimmed = line.trim();
+    if looks_like_card_number(trimmed) {
+        let digits: String = trimmed.chars().filter(char::is_ascii_digit).collect();
+        let last4 = &digits[digits.len() - 4..];
+        return (format!("•••• •••• •••• {last4}"), true);
+    }
+
+    if let Some((prefix, _rhs)) = split_secret_kv(line) {
+        return (format!("{prefix} ••••••••"), true);
+    }
+
+    // Handle "Bearer <token>" (case-insensitive)
+    let lower = line.to_ascii_lowercase();
+    if let Some(pos) = lower.find("bearer ") {
+        let after = &line[pos + 7..];
+        let tok_len = after
+            .find(|c: char| !is_token_char(c))
+            .unwrap_or(after.len());
+        if tok_len >= 12 {
+            let masked = format!(
+                "{}{}{}",
+                &line[..pos + 7],
+                mask_token(&after[..tok_len]),
+                &after[tok_len..]
+            );
+            return (masked, true);
+        }
+    }
+
+    let mut changed = false;
+    let mut out = String::with_capacity(line.len());
+    let mut idx = 0;
+    while idx < line.len() {
+        let rest = &line[idx..];
+        let ch = rest.chars().next().unwrap();
+        if is_token_char(ch) {
+            let end = rest
+                .find(|c: char| !is_token_char(c))
+                .unwrap_or(rest.len());
+            let tok = &rest[..end];
+            if is_secret_token(tok) {
+                out.push_str(&mask_token(tok));
+                changed = true;
+            } else {
+                out.push_str(tok);
+            }
+            idx += end;
+        } else {
+            out.push(ch);
+            idx += ch.len_utf8();
+        }
+    }
+    (out, changed)
+}
+
+pub fn is_sensitive_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains("-----BEGIN ") && trimmed.contains("PRIVATE KEY-----") {
+        return true;
+    }
+    trimmed.lines().any(|line| mask_line(line).1)
+}
+
+pub fn mask_sensitive_text(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.contains("-----BEGIN ") && trimmed.contains("PRIVATE KEY-----") {
+        let header = trimmed
+            .lines()
+            .find(|l| l.contains("-----BEGIN "))
+            .unwrap_or("-----BEGIN PRIVATE KEY-----");
+        return format!("{header}\n•••••••••••• (đã che private key)");
+    }
+    text.lines()
+        .map(|line| mask_line(line).0)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub fn classify_image(
     width: Option<u32>,
     height: Option<u32>,

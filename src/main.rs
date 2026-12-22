@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use cliprune::autostart;
 use cliprune::classify::ClipKind;
 use cliprune::clipboard::{
     IngestPayload, SELF_COPY_SUPPRESS_MS, SelfCopyGuard, build_new_clip_from_ingest,
@@ -227,7 +228,15 @@ fn run_daemon(show_on_start: bool) -> i32 {
     let tray_slot: Arc<Mutex<Option<rune::Tray>>> = Arc::new(Mutex::new(None));
     let ipc_slot: Arc<Mutex<Option<Arc<IpcServer>>>> = Arc::new(Mutex::new(Some(Arc::clone(&server))));
 
-    let model = UiModel::new(app_state, shortcut_command());
+    let autostart_dir = autostart::default_autostart_dir();
+    let mut model = UiModel::new(app_state, shortcut_command());
+    model.autostart_enabled = autostart::is_enabled(&autostart_dir);
+    let autostart_dir_cb = autostart_dir.clone();
+    model.autostart_toggle = Some(Arc::new(move |enable: bool| {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        autostart::set_enabled(&autostart_dir_cb, &exe, enable).map_err(|e| e.to_string())?;
+        Ok(autostart::is_enabled(&autostart_dir_cb))
+    }));
     let spec = AppSpec::<UiModel> {
         setup: Some(setup_ui_cache),
         on_key: Some(handle_key_event),
@@ -277,6 +286,7 @@ fn run_daemon(show_on_start: bool) -> i32 {
 
     // Wire in-process multi-MIME copy-back + self-copy suppression.
     let copy_guard_ui = Arc::clone(&self_copy_guard);
+    let copy_guard_merged = Arc::clone(&self_copy_guard);
     let copy_images_dir = images_dir.clone();
     let copy_sink: Arc<dyn Fn(&Clip, bool, &mut Tx) + Send + Sync> =
         Arc::new(move |clip: &Clip, plain_text: bool, tx: &mut Tx| {
@@ -299,6 +309,14 @@ fn run_daemon(show_on_start: bool) -> i32 {
             } else {
                 tx.copy(plain);
             }
+        });
+    let copy_merged_sink: Arc<dyn Fn(&str, &str, &mut Tx) + Send + Sync> =
+        Arc::new(move |text: &str, hash: &str, tx: &mut Tx| {
+            copy_guard_merged
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .mark(hash, now_ms());
+            tx.copy(text.to_string());
         });
 
     // Wire UiEffect dispatcher.
@@ -340,6 +358,9 @@ fn run_daemon(show_on_start: bool) -> i32 {
                 fx_handle.hide();
             }
             UiEffect::CopyAndHide {
+                show_generation, ..
+            }
+            | UiEffect::CopyMergedAndHide {
                 show_generation, ..
             } => {
                 let h = fx_handle.clone();
@@ -399,6 +420,7 @@ fn run_daemon(show_on_start: bool) -> i32 {
 
     handle.update(move |s, _| {
         s.copy_sink = Some(copy_sink);
+        s.copy_merged_sink = Some(copy_merged_sink);
         s.effect_sink = Some(effect_sink);
     });
 
@@ -752,6 +774,39 @@ fn main() {
         ),
         Some("pause") => send_cli(&sock, IpcRequest::Pause, false),
         Some("resume") => send_cli(&sock, IpcRequest::Resume, false),
+        Some("autostart") => {
+            let dir = autostart::default_autostart_dir();
+            match args.get(1).map(String::as_str) {
+                Some("on") => match std::env::current_exe()
+                    .and_then(|exe| autostart::set_enabled(&dir, &exe, true))
+                {
+                    Ok(()) => {
+                        println!("{}", autostart::desktop_file_path(&dir).display());
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("cliprune: failed to enable autostart: {e}");
+                        1
+                    }
+                },
+                Some("off") => match std::env::current_exe()
+                    .and_then(|exe| autostart::set_enabled(&dir, &exe, false))
+                {
+                    Ok(()) => {
+                        println!("disabled");
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("cliprune: failed to disable autostart: {e}");
+                        1
+                    }
+                },
+                _ => {
+                    println!("{}", if autostart::is_enabled(&dir) { "enabled" } else { "disabled" });
+                    0
+                }
+            }
+        }
         Some("status") => send_cli(&sock, IpcRequest::Status, false),
         Some("quit") => send_cli(&sock, IpcRequest::Quit, false),
         Some("stack") => match args.get(1).map(String::as_str) {
