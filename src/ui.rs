@@ -210,10 +210,11 @@ fn relative_time(copied_at_ms: i64, now: i64) -> String {
 }
 
 fn card_body_preview(s: &UiModel, clip: &Clip, p: Palette, compact: bool) -> El {
-    let body_font = TextStyle::new(if compact { 10.5 } else { 11.5 }, 400.0).lh(1.38);
+    let body_font = TextStyle::new(if compact { 10.5 } else { 11.5 }, 400.0)
+        .lh(if compact { 14.5 } else { 16.5 });
     let mono_font = TextStyle::new(if compact { 9.5 } else { 10.5 }, 400.0)
         .mono()
-        .lh(1.35);
+        .lh(if compact { 13.5 } else { 15.5 });
 
     match clip.kind {
         ClipKind::Color => {
@@ -273,7 +274,7 @@ fn card_body_preview(s: &UiModel, clip: &Clip, p: Palette, compact: bool) -> El 
                         .color(p.text)
                 })
                 .collect();
-            col().w_full().grow(1.0).gap(3.0).children(lines)
+            col().w_full().grow(1.0).gap(6.0).children(lines)
         }
         ClipKind::Link => {
             let url = clip.text_content.as_deref().unwrap_or("");
@@ -556,8 +557,8 @@ fn filter_chips(s: &UiModel, p: Palette) -> El {
 
 fn clip_card(s: &UiModel, idx: usize, clip: &Clip, p: Palette, compact: bool, now: i64) -> El {
     let selected = idx == s.app.selected_index;
-    let w = if compact { 196.0 } else { 222.0 };
-    let h = if compact { 148.0 } else { 182.0 };
+    let w = if compact { 196.0 } else { 228.0 };
+    let h = if compact { 148.0 } else { 198.0 };
     let hc = kind_color(clip.kind);
     let slot_badge = if idx < 9 {
         format!("Alt+{}", idx + 1)
@@ -728,6 +729,21 @@ fn layout_bottom_strip(s: &UiModel, p: Palette, now: i64) -> El {
         .gap(10.0)
         .child(top_toolbar(s, p, false))
         .child(strip_content)
+        .child(
+            row()
+                .justify_between()
+                .center_y()
+                .child(
+                    text("←/→ Chọn · Enter Copy · Shift+Enter Plain · Space Quick Look · Ctrl+P Pin · Ctrl+S Stack · Tab Đổi tab")
+                        .font(TextStyle::new(10.0, 400.0))
+                        .color(p.muted),
+                )
+                .child(
+                    text(format!("{} mục", s.app.clips.len()))
+                        .font(TextStyle::new(10.0, 500.0))
+                        .color(p.muted),
+                ),
+        )
 }
 
 fn preview_pane(s: &UiModel, p: Palette, now: i64) -> El {
@@ -789,7 +805,7 @@ fn preview_pane(s: &UiModel, p: Palette, now: i64) -> El {
             .scroll(ScrollSpec::default())
             .child(
                 text(clip.text_content.as_deref().unwrap_or(""))
-                    .font(TextStyle::new(11.5, 400.0).mono().lh(1.45))
+                    .font(TextStyle::new(11.5, 400.0).mono().lh(17.5))
                     .wrap()
                     .color(p.code_fg),
             ),
@@ -799,7 +815,7 @@ fn preview_pane(s: &UiModel, p: Palette, now: i64) -> El {
             .scroll(ScrollSpec::default())
             .child(
                 text(clip.text_content.as_deref().unwrap_or(""))
-                    .font(TextStyle::new(12.5, 400.0).lh(1.5))
+                    .font(TextStyle::new(12.5, 400.0).lh(19.0))
                     .wrap()
                     .color(p.text),
             ),
@@ -909,7 +925,7 @@ fn layout_spotlight(s: &UiModel, p: Palette, now: i64) -> El {
             .children(s.app.clips.iter().enumerate().map(|(i, c)| {
                 let selected = i == s.app.selected_index;
                 let title = match c.kind {
-                    ClipKind::Image => c.preview_meta.clone(),
+                    ClipKind::Image | ClipKind::File => c.preview_meta.clone(),
                     _ => truncate_chars(
                         &c.text_content
                             .as_deref()
@@ -1313,7 +1329,7 @@ fn settings_modal(s: &UiModel, p: Palette) -> El {
     el().key("settings-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .hit()
-        .fill(rgba(0.0, 0.0, 0.0, if p.dark { 0.56 } else { 0.30 }))
+        .fill(rgba(0.0, 0.0, 0.0, if p.dark { 0.72 } else { 0.42 }))
         .center()
         .child(sheet)
 }
@@ -1421,8 +1437,9 @@ fn pin_picker_modal(s: &UiModel, p: Palette) -> El {
                                 .placeholder("Tên Pinboard...", p.muted)
                                 .color(p.text)
                                 .grow(1.0)
-                                .h(30.0)
-                                .px(8.0)
+                                .h(32.0)
+                                .px(9.0)
+                                .py(7.0)
                                 .radius(radius::SM)
                                 .fill(p.card_alt)
                                 .border(1.0, p.border)
@@ -1449,7 +1466,7 @@ fn pin_picker_modal(s: &UiModel, p: Palette) -> El {
     el().key("pin-picker-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .hit()
-        .fill(rgba(0.0, 0.0, 0.0, if p.dark { 0.56 } else { 0.30 }))
+        .fill(rgba(0.0, 0.0, 0.0, if p.dark { 0.72 } else { 0.42 }))
         .center()
         .child(sheet)
 }
