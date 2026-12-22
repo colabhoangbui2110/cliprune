@@ -217,6 +217,11 @@ fn esc_unwinds_pin_picker_then_settings_then_quick_look_then_search_then_hide() 
 fn blur_respects_250ms_grace_and_open_modals() {
     let (_tmp, mut st) = make_state("blur");
     st.on_show(1000, None);
+    // Spurious blur before gaining focus must not hide even after grace window
+    assert!(st.handle_blur(1000 + BLUR_GRACE_MS + 500).is_empty());
+    assert!(st.visible);
+
+    st.on_focus_gained();
     assert!(st.handle_blur(1000 + BLUR_GRACE_MS - 1).is_empty());
 
     st.settings_open = true;

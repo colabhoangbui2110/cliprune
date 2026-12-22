@@ -249,13 +249,16 @@ fn run_daemon(show_on_start: bool) -> i32 {
         .windowless()
         .keep_running()
         .on_window_focus(move |ev| {
-            if !ev.focused()
-                && let Some(h) = blur_handle_cb.lock().unwrap_or_else(|e| e.into_inner()).clone()
-            {
+            let focused = ev.focused();
+            if let Some(h) = blur_handle_cb.lock().unwrap_or_else(|e| e.into_inner()).clone() {
                 h.update(move |s, tx| {
-                    let fx = s.app.handle_blur(now_ms());
-                    if !fx.is_empty() {
-                        s.emit_effects(fx, tx);
+                    if focused {
+                        s.app.on_focus_gained();
+                    } else {
+                        let fx = s.app.handle_blur(now_ms());
+                        if !fx.is_empty() {
+                            s.emit_effects(fx, tx);
+                        }
                     }
                 });
             }

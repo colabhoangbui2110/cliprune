@@ -90,6 +90,7 @@ pub struct AppState {
     pub ydotool_ok: bool,
     pub last_shown_at_ms: i64,
     pub show_generation: u64,
+    pub has_focused: bool,
     pub visible: bool,
     pub toast: Option<(String, i64)>,
     pub counts: (usize, usize, usize),
@@ -122,6 +123,7 @@ impl AppState {
             ydotool_ok,
             last_shown_at_ms: 0,
             show_generation: 0,
+            has_focused: false,
             visible: false,
             toast: None,
             counts: (0, 0, 0),
@@ -194,6 +196,7 @@ impl AppState {
 
     pub fn on_show(&mut self, now_ms: i64, tab: Option<QueryTab>) -> Vec<UiEffect> {
         self.visible = true;
+        self.has_focused = false;
         self.show_generation = self.show_generation.wrapping_add(1);
         self.last_shown_at_ms = now_ms;
         self.selected_index = 0;
@@ -207,8 +210,13 @@ impl AppState {
         vec![self.placement_effect()]
     }
 
+    pub fn on_focus_gained(&mut self) {
+        self.has_focused = true;
+    }
+
     pub fn on_hide(&mut self) -> Vec<UiEffect> {
         self.visible = false;
+        self.has_focused = false;
         self.settings_open = false;
         self.pin_picker_open = false;
         self.confirm_clear_history = false;
@@ -438,6 +446,7 @@ impl AppState {
 
     pub fn handle_blur(&mut self, now_ms: i64) -> Vec<UiEffect> {
         if !self.visible
+            || !self.has_focused
             || self.settings_open
             || self.pin_picker_open
             || now_ms.saturating_sub(self.last_shown_at_ms) < BLUR_GRACE_MS
