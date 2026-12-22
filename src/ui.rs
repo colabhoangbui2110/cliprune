@@ -26,6 +26,7 @@ pub struct UiModel {
     pub search_edit: TextEdit,
     pub pinboard_edit: TextEdit,
     pub new_pinboard_color: String,
+    pub editing_pinboard_id: Option<i64>,
     pub image_cache: Option<ImageCache>,
     pub images: RefCell<HashMap<String, Image>>,
     pub effect_sink: Option<Arc<dyn Fn(UiEffect) + Send + Sync>>,
@@ -49,6 +50,7 @@ impl UiModel {
             search_edit,
             pinboard_edit,
             new_pinboard_color: PINBOARD_COLORS[0].to_string(),
+            editing_pinboard_id: None,
             image_cache: None,
             images: RefCell::new(HashMap::new()),
             effect_sink: None,
@@ -77,6 +79,8 @@ impl UiModel {
                 copy_fn(clip, plain_text, tx);
             } else if let UiEffect::CopyText(ref value) = effect {
                 tx.copy(value.clone());
+            } else if matches!(effect, UiEffect::FocusSearch) {
+                tx.focus("search-input", true);
             }
             if let Some(ref sink) = self.effect_sink {
                 sink(effect);
@@ -1204,6 +1208,8 @@ fn settings_modal(s: &UiModel, p: Palette) -> El {
     let sheet = col()
         .key("settings-modal")
         .w(580.0)
+        .max_h(480.0)
+        .scroll(ScrollSpec::default())
         .padding(18.0)
         .gap(12.0)
         .radius(16.0)
@@ -1342,40 +1348,73 @@ fn pin_picker_modal(s: &UiModel, p: Palette) -> El {
         .map(|c| c.pinboard_ids.clone())
         .unwrap_or_default();
 
-    let board_rows = col().gap(5.0).children(s.app.pinboards.iter().map(|pb| {
-        let pb_id = pb.id;
-        let pinned = current_pins.contains(&pb_id);
-        let accent = hex_or(&pb.color, p.accent);
-        row()
-            .key(format!("pin-toggle-{pb_id}"))
-            .role("button")
-            .label(pb.name.clone())
-            .w_full()
-            .h(34.0)
-            .px(10.0)
-            .justify_between()
-            .center_y()
-            .radius(radius::MD)
-            .fill(if pinned { p.accent_soft } else { p.card_alt })
-            .border(1.0, if pinned { accent } else { p.border })
-            .on_press(move |m: &mut UiModel| {
-                if let Some(cid) = selected_id {
-                    let _ = m.app.toggle_pin(cid, pb_id, now_ms());
-                }
-            })
-            .child(
-                row()
-                    .gap(8.0)
-                    .center_y()
-                    .child(el().size(9.0, 9.0).radius(4.5).fill(accent))
-                    .child(text(&pb.name).font(TextStyle::new(12.0, 500.0)).color(p.text)),
-            )
-            .child(
-                text(if pinned { "Pinned" } else { "+ Pin" })
-                    .font(TextStyle::new(11.0, 600.0))
-                    .color(if pinned { accent } else { p.muted }),
-            )
-    }));
+    let board_rows = col()
+        .max_h(190.0)
+        .scroll(ScrollSpec::default())
+        .gap(5.0)
+        .children(s.app.pinboards.iter().map(|pb| {
+            let pb_id = pb.id;
+            let pb_name = pb.name.clone();
+            let pb_color = pb.color.clone();
+            let pinned = current_pins.contains(&pb_id);
+            let accent = hex_or(&pb.color, p.accent);
+            row()
+                .key(format!("pin-row-{pb_id}"))
+                .w_full()
+                .h(34.0)
+                .px(8.0)
+                .gap(6.0)
+                .justify_between()
+                .center_y()
+                .radius(radius::MD)
+                .fill(if pinned { p.accent_soft } else { p.card_alt })
+                .border(1.0, if pinned { accent } else { p.border })
+                .child(
+                    row()
+                        .key(format!("pin-toggle-{pb_id}"))
+                        .role("button")
+                        .label(pb.name.clone())
+                        .grow(1.0)
+                        .gap(8.0)
+                        .center_y()
+                        .on_press(move |m: &mut UiModel| {
+                            if let Some(cid) = selected_id {
+                                let _ = m.app.toggle_pin(cid, pb_id, now_ms());
+                            }
+                        })
+                        .child(el().size(9.0, 9.0).radius(4.5).fill(accent))
+                        .child(text(&pb.name).font(TextStyle::new(12.0, 500.0)).color(p.text))
+                        .child(
+                            text(if pinned { "Pinned" } else { "+ Pin" })
+                                .font(TextStyle::new(10.5, 600.0))
+                                .color(if pinned { accent } else { p.muted }),
+                        ),
+                )
+                .child(
+                    row()
+                        .gap(4.0)
+                        .center_y()
+                        .child(
+                            action_btn(format!("pin-rename-start-{pb_id}"), "Edit", p, false)
+                                .on_press(move |m: &mut UiModel| {
+                                    m.editing_pinboard_id = Some(pb_id);
+                                    m.pinboard_edit.replace_text(&pb_name);
+                                    m.new_pinboard_color = pb_color.clone();
+                                }),
+                        )
+                        .child(
+                            action_btn(format!("pin-delete-{pb_id}"), "Del", p, true)
+                                .on_press(move |m: &mut UiModel| {
+                                    if m.editing_pinboard_id == Some(pb_id) {
+                                        m.editing_pinboard_id = None;
+                                    }
+                                    if let Err(err) = m.app.delete_pinboard(pb_id) {
+                                        m.app.set_toast(format!("Lỗi xóa: {err}"), now_ms());
+                                    }
+                                }),
+                        ),
+                )
+        }));
 
     let color_swatches = row().gap(5.0).children(PINBOARD_COLORS.into_iter().map(|hex| {
         let active = s.new_pinboard_color == hex;
@@ -1392,9 +1431,52 @@ fn pin_picker_modal(s: &UiModel, p: Palette) -> El {
             })
     }));
 
+    let editing_id = s.editing_pinboard_id;
+    let form_title = if editing_id.is_some() {
+        "Đổi tên / màu Pinboard"
+    } else {
+        "Tạo Pinboard mới"
+    };
+    let submit_btn = if let Some(edit_id) = editing_id {
+        action_btn("pin-rename-save", "Lưu", p, false).on_press(move |m: &mut UiModel| {
+            let name = m.pinboard_edit.text.trim().to_string();
+            let color = m.new_pinboard_color.clone();
+            if !name.is_empty() {
+                match m.app.rename_pinboard(edit_id, &name, &color) {
+                    Ok(()) => {
+                        m.editing_pinboard_id = None;
+                        m.pinboard_edit.replace_text("");
+                        m.app.set_toast(format!("Đã cập nhật '{name}'"), now_ms());
+                    }
+                    Err(err) => {
+                        m.app.set_toast(format!("Không thể đổi tên: {err}"), now_ms());
+                    }
+                }
+            }
+        })
+    } else {
+        action_btn("create-pinboard-btn", "Tạo", p, false).on_press(|m: &mut UiModel| {
+            let name = m.pinboard_edit.text.trim().to_string();
+            let color = m.new_pinboard_color.clone();
+            if !name.is_empty() {
+                match m.app.create_pinboard(&name, &color) {
+                    Ok(_) => {
+                        m.pinboard_edit.replace_text("");
+                        m.app.set_toast(format!("Đã tạo '{name}'"), now_ms());
+                    }
+                    Err(err) => {
+                        m.app.set_toast(format!("Không thể tạo: {err}"), now_ms());
+                    }
+                }
+            }
+        })
+    };
+
     let sheet = col()
         .key("pin-picker-modal")
-        .w(360.0)
+        .w(400.0)
+        .max_h(440.0)
+        .scroll(ScrollSpec::default())
         .padding(16.0)
         .gap(10.0)
         .radius(14.0)
@@ -1411,8 +1493,13 @@ fn pin_picker_modal(s: &UiModel, p: Palette) -> El {
                         .color(p.text),
                 )
                 .child(
-                    action_btn("pin-picker-close", "Close", p, false)
-                        .on_press(|m: &mut UiModel| m.app.pin_picker_open = false),
+                    action_btn("pin-picker-close", "Close", p, false).on_press(
+                        |m: &mut UiModel, tx: &mut Tx| {
+                            m.editing_pinboard_id = None;
+                            let fx = m.app.handle_key(ActionKey::Escape, now_ms());
+                            m.emit_effects(fx, tx);
+                        },
+                    ),
                 ),
         )
         .child(board_rows)
@@ -1422,9 +1509,22 @@ fn pin_picker_modal(s: &UiModel, p: Palette) -> El {
                 .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
                 .pt(8.0)
                 .child(
-                    text("Tạo Pinboard mới")
-                        .font(TextStyle::new(11.0, 600.0))
-                        .color(p.muted),
+                    row()
+                        .justify_between()
+                        .center_y()
+                        .child(
+                            text(form_title)
+                                .font(TextStyle::new(11.0, 600.0))
+                                .color(p.muted),
+                        )
+                        .children(editing_id.map(|_| {
+                            action_btn("pin-rename-cancel", "Hủy", p, false).on_press(
+                                |m: &mut UiModel| {
+                                    m.editing_pinboard_id = None;
+                                    m.pinboard_edit.replace_text("");
+                                },
+                            )
+                        })),
                 )
                 .child(
                     row()
@@ -1445,20 +1545,7 @@ fn pin_picker_modal(s: &UiModel, p: Palette) -> El {
                                 .border(1.0, p.border)
                                 .on_edit(|m: &mut UiModel| &mut m.pinboard_edit),
                         )
-                        .child(
-                            action_btn("create-pinboard-btn", "Tạo", p, false).on_press(
-                                |m: &mut UiModel| {
-                                    let name = m.pinboard_edit.text.trim().to_string();
-                                    let color = m.new_pinboard_color.clone();
-                                    if !name.is_empty()
-                                        && m.app.create_pinboard(&name, &color).is_ok()
-                                    {
-                                        m.pinboard_edit.replace_text("");
-                                        m.app.set_toast(format!("Đã tạo '{name}'"), now_ms());
-                                    }
-                                },
-                            ),
-                        ),
+                        .child(submit_btn),
                 )
                 .child(color_swatches),
         );

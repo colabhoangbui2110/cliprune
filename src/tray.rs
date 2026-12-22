@@ -62,7 +62,7 @@ pub fn start_tray(
         TrayEvent::Menu(id) => match id.as_str() {
             "toggle" => on_cmd(IpcRequest::Toggle),
             "stack" => on_cmd(IpcRequest::Stack),
-            "pause" => on_cmd(IpcRequest::Pause),
+            "pause" => on_cmd(IpcRequest::PauseToggle),
             "settings" => on_cmd(IpcRequest::Settings),
             "quit" => on_cmd(IpcRequest::Quit),
             _ => {}

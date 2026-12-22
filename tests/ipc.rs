@@ -147,6 +147,7 @@ fn extension_hello_receives_place_push_and_tracks_disconnect() {
     let push = ExtPush::Place {
         layout: LayoutKind::FloatingDock,
         quick_look: true,
+        modal_open: false,
         visible: true,
     };
     server.push_to_extension(&push);
@@ -166,5 +167,43 @@ fn extension_hello_receives_place_push_and_tracks_disconnect() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(!server.extension_connected());
-    server.shutdown();
+    server.shutdown_in_place();
+    assert!(!sock.exists());
+}
+
+#[test]
+fn ensures_private_temp_dir_mode_0700() {
+    let tmp = TempDir::new("privdir");
+    let sub = tmp.0.join("incoming");
+    cliprune::ipc::ensure_private_dir(&sub).unwrap();
+    let mode = fs::metadata(&sub).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700);
+}
+
+#[test]
+fn round_trips_pause_toggle_command() {
+    let tmp = TempDir::new("ptoggle");
+    let sock = tmp.0.join("cliprune.sock");
+    let server = IpcServer::bind(&sock, |ev| {
+        if let ServerEvent::Command { req, reply } = ev {
+            let msg = match req {
+                IpcRequest::PauseToggle => "pause-toggled",
+                _ => "other",
+            };
+            let _ = reply.send(IpcResponse {
+                ok: true,
+                message: Some(msg.to_string()),
+                data: None,
+            });
+        }
+    })
+    .unwrap();
+    assert_eq!(
+        send_request(&sock, &IpcRequest::PauseToggle)
+            .unwrap()
+            .message
+            .as_deref(),
+        Some("pause-toggled")
+    );
+    server.shutdown_in_place();
 }

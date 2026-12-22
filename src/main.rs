@@ -14,7 +14,7 @@ use cliprune::clipboard::{
 };
 use cliprune::ipc::{
     ExtPush, IpcError, IpcRequest, IpcResponse, IpcServer, ServerEvent, default_socket_path,
-    default_temp_image_dir, send_request,
+    default_temp_image_dir, ensure_private_dir, send_request,
 };
 use cliprune::state::{AppState, BridgeStatus, UiEffect};
 use cliprune::store::{AutoPasteMode, Clip, LayoutKind, QueryTab, Store};
@@ -145,7 +145,34 @@ fn send_cli(sock: &Path, req: IpcRequest, autostart: bool) -> i32 {
 fn run_daemon(show_on_start: bool) -> i32 {
     let sock_path = default_socket_path();
     let temp_dir = default_temp_image_dir();
-    let _ = fs::create_dir_all(&temp_dir);
+
+    // Bind single-instance IPC socket FIRST before touching temp images or SQLite.
+    let early_handler: Arc<Mutex<Option<Arc<dyn Fn(ServerEvent) + Send + Sync>>>> =
+        Arc::new(Mutex::new(None));
+    let early_cb = Arc::clone(&early_handler);
+    let server = match IpcServer::bind(&sock_path, move |ev| {
+        let maybe_fn = early_cb.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(f) = maybe_fn {
+            f(ev);
+        } else if let ServerEvent::Command { reply, .. } = ev {
+            let _ = reply.send(IpcResponse::err("daemon starting"));
+        }
+    }) {
+        Ok(s) => Arc::new(s),
+        Err(IpcError::AlreadyRunning(p)) => {
+            eprintln!("cliprune: already running at {}", p.display());
+            if show_on_start {
+                let _ = send_request(&sock_path, &IpcRequest::Show);
+            }
+            return 0;
+        }
+        Err(e) => {
+            eprintln!("cliprune: failed to bind IPC socket {}: {e}", sock_path.display());
+            return 1;
+        }
+    };
+
+    let _ = ensure_private_dir(&temp_dir);
     cleanup_stale_temp_images(&temp_dir);
 
     let data_dir = default_data_dir();
@@ -153,6 +180,7 @@ fn run_daemon(show_on_start: bool) -> i32 {
         Ok(s) => s,
         Err(e) => {
             eprintln!("cliprune: failed to open store at {}: {e}", data_dir.display());
+            server.shutdown_in_place();
             return 1;
         }
     };
@@ -162,6 +190,7 @@ fn run_daemon(show_on_start: bool) -> i32 {
         Ok(s) => s,
         Err(e) => {
             eprintln!("cliprune: failed to initialize state: {e}");
+            server.shutdown_in_place();
             return 1;
         }
     };
@@ -171,7 +200,7 @@ fn run_daemon(show_on_start: bool) -> i32 {
     let self_copy_guard = Arc::new(Mutex::new(SelfCopyGuard::new(SELF_COPY_SUPPRESS_MS)));
     let data_control_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let tray_slot: Arc<Mutex<Option<rune::Tray>>> = Arc::new(Mutex::new(None));
-    let ipc_slot: Arc<Mutex<Option<Arc<IpcServer>>>> = Arc::new(Mutex::new(None));
+    let ipc_slot: Arc<Mutex<Option<Arc<IpcServer>>>> = Arc::new(Mutex::new(Some(Arc::clone(&server))));
 
     let model = UiModel::new(app_state, shortcut_command());
     let spec = AppSpec::<UiModel> {
@@ -187,7 +216,6 @@ fn run_daemon(show_on_start: bool) -> i32 {
 
     let blur_handle_cell: Arc<Mutex<Option<rune::AppHandle<UiModel>>>> = Arc::new(Mutex::new(None));
     let blur_handle_cb = Arc::clone(&blur_handle_cell);
-    let blur_ipc = Arc::clone(&ipc_slot);
 
     let app = App::new(spec)
         .with_state(model)
@@ -201,13 +229,11 @@ fn run_daemon(show_on_start: bool) -> i32 {
             if !ev.focused()
                 && let Some(h) = blur_handle_cb.lock().unwrap_or_else(|e| e.into_inner()).clone()
             {
-                let ipc_ref = Arc::clone(&blur_ipc);
                 h.update(move |s, tx| {
                     let fx = s.app.handle_blur(now_ms());
                     if !fx.is_empty() {
                         s.emit_effects(fx, tx);
                     }
-                    let _ = &ipc_ref;
                 });
             }
         });
@@ -250,6 +276,7 @@ fn run_daemon(show_on_start: bool) -> i32 {
             UiEffect::SyncPlacement {
                 layout,
                 quick_look,
+                modal_open,
                 visible,
             } => {
                 if let Some(server) = fx_ipc
@@ -260,6 +287,7 @@ fn run_daemon(show_on_start: bool) -> i32 {
                     server.push_to_extension(&ExtPush::Place {
                         layout,
                         quick_look,
+                        modal_open,
                         visible,
                     });
                 }
@@ -267,21 +295,45 @@ fn run_daemon(show_on_start: bool) -> i32 {
             UiEffect::HidePanel => {
                 fx_handle.hide();
             }
-            UiEffect::CopyAndHide { .. } => {
+            UiEffect::CopyAndHide {
+                show_generation, ..
+            } => {
                 let h = fx_handle.clone();
-                // Give Wayland a brief tick to commit the selection offer before hiding the surface.
+                let ipc_copy = Arc::clone(&fx_ipc);
+                // Give Wayland a brief tick to commit the selection offer before hiding,
+                // guarded by show_generation so a rapid re-open is never hidden.
                 thread::spawn(move || {
                     thread::sleep(Duration::from_millis(80));
-                    h.hide();
-                    h.update(|s, _| {
-                        if s.app.settings.auto_paste == AutoPasteMode::Ydotool && s.app.ydotool_ok {
+                    let (tx_g, rx_g) = std::sync::mpsc::sync_channel(1);
+                    h.update(move |s, _| {
+                        let hide_ok = s.app.should_apply_delayed_hide(show_generation);
+                        let layout = s.app.settings.layout;
+                        let auto_paste = hide_ok
+                            && s.app.settings.auto_paste == AutoPasteMode::Ydotool
+                            && s.app.ydotool_ok;
+                        let _ = tx_g.send((hide_ok, layout, auto_paste));
+                    });
+                    if let Ok((true, layout, auto_paste)) = rx_g.recv_timeout(Duration::from_secs(2))
+                    {
+                        h.hide();
+                        if let Some(server) =
+                            ipc_copy.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                        {
+                            server.push_to_extension(&ExtPush::Place {
+                                layout,
+                                quick_look: false,
+                                modal_open: false,
+                                visible: false,
+                            });
+                        }
+                        if auto_paste {
                             thread::spawn(|| {
                                 if let Err(err) = trigger_ydotool_paste() {
                                     eprintln!("cliprune: ydotool failed: {err}");
                                 }
                             });
                         }
-                    });
+                    }
                 });
             }
             UiEffect::NotifyPaused(paused) => {
@@ -292,7 +344,7 @@ fn run_daemon(show_on_start: bool) -> i32 {
             UiEffect::Quit => {
                 fx_handle.quit();
             }
-            UiEffect::CopyText(_) => {}
+            UiEffect::CopyText(_) | UiEffect::FocusSearch => {}
         }
     });
 
@@ -313,23 +365,29 @@ fn run_daemon(show_on_start: bool) -> i32 {
     let dispatch_req: Arc<dyn Fn(IpcRequest) -> IpcResponse + Send + Sync> =
         Arc::new(move |req: IpcRequest| match req {
             IpcRequest::Toggle => {
+                let (tx_v, rx_v) = std::sync::mpsc::sync_channel(1);
                 let h = dispatch_handle.clone();
                 h.update(move |s, tx| {
-                    if s.app.visible {
-                        let fx = s.app.on_hide();
-                        s.emit_effects(fx, tx);
-                    } else {
+                    let show_now = !s.app.visible;
+                    if show_now {
                         let fx = s.app.on_show(now_ms(), None);
                         s.emit_effects(fx, tx);
                         tx.focus("cliprune-root", true);
+                    } else {
+                        let fx = s.app.on_hide();
+                        s.emit_effects(fx, tx);
                     }
+                    let _ = tx_v.send(show_now);
                 });
-                let was_visible = dispatch_handle.is_visible();
-                if was_visible {
-                    dispatch_handle.hide();
-                } else {
-                    dispatch_handle.open();
-                    dispatch_handle.focus();
+                match rx_v.recv_timeout(Duration::from_secs(2)) {
+                    Ok(true) => {
+                        dispatch_handle.open();
+                        dispatch_handle.focus();
+                    }
+                    Ok(false) => {
+                        dispatch_handle.hide();
+                    }
+                    Err(_) => return IpcResponse::err("toggle timeout"),
                 }
                 IpcResponse::ok_msg("toggled")
             }
@@ -403,10 +461,23 @@ fn run_daemon(show_on_start: bool) -> i32 {
                     s.app.settings_open = true;
                     let fx = s.app.on_show(now_ms(), None);
                     s.emit_effects(fx, tx);
+                    tx.focus("cliprune-root", true);
                 });
                 dispatch_handle.open();
                 dispatch_handle.focus();
                 IpcResponse::ok_msg("settings shown")
+            }
+            IpcRequest::PauseToggle => {
+                let t = Arc::clone(&dispatch_tray);
+                dispatch_handle.update(move |s, tx| {
+                    let fx = s.app.toggle_paused();
+                    let paused = s.app.settings.paused;
+                    if let Some(tray) = t.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                        update_tray(tray, paused);
+                    }
+                    s.emit_effects(fx, tx);
+                });
+                IpcResponse::ok_msg("pause toggled")
             }
             IpcRequest::Pause => {
                 let t = Arc::clone(&dispatch_tray);
@@ -502,7 +573,7 @@ fn run_daemon(show_on_start: bool) -> i32 {
     let server_dispatch = Arc::clone(&dispatch_req);
     let server_handle = handle.clone();
     let server_dc = Arc::clone(&data_control_active);
-    let server = match IpcServer::bind(&sock_path, move |ev| match ev {
+    let event_fn: Arc<dyn Fn(ServerEvent) + Send + Sync> = Arc::new(move |ev| match ev {
         ServerEvent::Command { req, reply } => {
             let resp = server_dispatch(req);
             let _ = reply.send(resp);
@@ -520,21 +591,8 @@ fn run_daemon(show_on_start: bool) -> i32 {
                 s.app.bridge_status = status;
             });
         }
-    }) {
-        Ok(s) => Arc::new(s),
-        Err(IpcError::AlreadyRunning(p)) => {
-            eprintln!("cliprune: already running at {}", p.display());
-            if show_on_start {
-                let _ = send_request(&sock_path, &IpcRequest::Show);
-            }
-            return 0;
-        }
-        Err(e) => {
-            eprintln!("cliprune: failed to bind IPC socket {}: {e}", sock_path.display());
-            return 1;
-        }
-    };
-    *ipc_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&server));
+    });
+    *early_handler.lock().unwrap_or_else(|e| e.into_inner()) = Some(event_fn);
 
     // Probe wlr-data-control (no-op returning None on GNOME Mutter 50.1).
     let dc_guard = Arc::clone(&self_copy_guard);
@@ -584,12 +642,10 @@ fn run_daemon(show_on_start: bool) -> i32 {
         });
     }
 
+    rune::orderly_exit();
     app.run();
-    if let Ok(srv) = Arc::try_unwrap(server) {
-        srv.shutdown();
-    } else {
-        let _ = fs::remove_file(&sock_path);
-    }
+    server.shutdown_in_place();
+    *ipc_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
     0
 }
 

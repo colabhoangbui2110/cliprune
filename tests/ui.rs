@@ -162,3 +162,31 @@ fn pin_picker_creates_pinboard_and_empty_state_renders() {
     rt.frame(1.0 / 60.0);
     assert!(rt.find("empty-state").is_some());
 }
+
+#[test]
+fn pin_picker_renames_and_deletes_pinboard() {
+    let (_tmp, model) = make_model("pin-crud");
+    let env = Env { system_dark: true, scale: 1.0 };
+    let mut rt = Runtime::new(model, view, (1280.0, 500.0), env);
+    rt.frame(0.0);
+
+    let first_id = rt.state.app.pinboards[0].id;
+    rt.update(|s, _| {
+        s.app.pin_picker_open = true;
+    });
+    rt.frame(1.0 / 60.0);
+    rt.click(&format!("pin-rename-start-{first_id}"));
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, _| s.pinboard_edit.replace_text("Renamed"));
+    rt.frame(1.0 / 60.0);
+    rt.click("pin-rename-save");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.app.pinboards.iter().find(|p| p.id == first_id).unwrap().name,
+        "Renamed"
+    );
+
+    rt.click(&format!("pin-delete-{first_id}"));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.app.pinboards.iter().all(|p| p.id != first_id));
+}

@@ -29,12 +29,15 @@ pub enum UiEffect {
         clip: Clip,
         plain_text: bool,
         pop_stack_pos: Option<i64>,
+        show_generation: u64,
     },
     CopyText(String),
+    FocusSearch,
     HidePanel,
     SyncPlacement {
         layout: LayoutKind,
         quick_look: bool,
+        modal_open: bool,
         visible: bool,
     },
     NotifyPaused(bool),
@@ -86,6 +89,7 @@ pub struct AppState {
     pub bridge_status: BridgeStatus,
     pub ydotool_ok: bool,
     pub last_shown_at_ms: i64,
+    pub show_generation: u64,
     pub visible: bool,
     pub toast: Option<(String, i64)>,
     pub counts: (usize, usize, usize),
@@ -117,6 +121,7 @@ impl AppState {
             bridge_status,
             ydotool_ok,
             last_shown_at_ms: 0,
+            show_generation: 0,
             visible: false,
             toast: None,
             counts: (0, 0, 0),
@@ -154,6 +159,7 @@ impl AppState {
         self.tab = tab;
         self.selected_index = 0;
         self.pin_picker_open = false;
+        self.search_focused = false;
         let _ = self.refresh();
     }
 
@@ -177,12 +183,18 @@ impl AppState {
         UiEffect::SyncPlacement {
             layout: self.settings.layout,
             quick_look: self.quick_look,
+            modal_open: self.settings_open || self.pin_picker_open,
             visible: self.visible,
         }
     }
 
+    pub fn should_apply_delayed_hide(&self, generation: u64) -> bool {
+        !self.visible && self.show_generation == generation
+    }
+
     pub fn on_show(&mut self, now_ms: i64, tab: Option<QueryTab>) -> Vec<UiEffect> {
         self.visible = true;
+        self.show_generation = self.show_generation.wrapping_add(1);
         self.last_shown_at_ms = now_ms;
         self.selected_index = 0;
         self.search_focused = false;
@@ -232,6 +244,14 @@ impl AppState {
     }
 
     pub fn handle_key(&mut self, key: ActionKey, now_ms: i64) -> Vec<UiEffect> {
+        // When a modal is open, only allow Escape and that modal's own toggle chord.
+        if self.pin_picker_open && !matches!(key, ActionKey::Escape | ActionKey::CtrlP) {
+            return Vec::new();
+        }
+        if self.settings_open && !matches!(key, ActionKey::Escape | ActionKey::OpenSettings) {
+            return Vec::new();
+        }
+
         match key {
             ActionKey::Left => {
                 if self.settings.layout != LayoutKind::Spotlight {
@@ -287,11 +307,12 @@ impl AppState {
             }
             ActionKey::FocusSearch => {
                 self.search_focused = true;
-                Vec::new()
+                vec![UiEffect::FocusSearch]
             }
             ActionKey::CtrlP => {
-                if self.selected_clip().is_some() {
+                if self.selected_clip().is_some() || self.pin_picker_open {
                     self.pin_picker_open = !self.pin_picker_open;
+                    return vec![self.placement_effect()];
                 }
                 Vec::new()
             }
@@ -309,7 +330,7 @@ impl AppState {
                 if self.settings_open {
                     self.pin_picker_open = false;
                 }
-                Vec::new()
+                vec![self.placement_effect()]
             }
             ActionKey::Delete => {
                 self.delete_selected(now_ms);
@@ -342,18 +363,19 @@ impl AppState {
             ActionKey::Escape => {
                 if self.pin_picker_open {
                     self.pin_picker_open = false;
-                    return Vec::new();
+                    return vec![self.placement_effect()];
                 }
                 if self.settings_open {
                     self.settings_open = false;
                     self.confirm_clear_history = false;
-                    return Vec::new();
+                    return vec![self.placement_effect()];
                 }
                 if self.quick_look {
                     self.quick_look = false;
                     return vec![self.placement_effect()];
                 }
                 if !self.search.is_empty() {
+                    self.search_focused = false;
                     self.set_search(String::new());
                     return Vec::new();
                 }
@@ -375,8 +397,8 @@ impl AppState {
                         clip: head,
                         plain_text,
                         pop_stack_pos: pos,
+                        show_generation: self.show_generation,
                     },
-                    self.placement_effect(),
                 ];
             }
             self.set_toast("Paste Stack đang trống", now_ms);
@@ -403,13 +425,14 @@ impl AppState {
         let _ = self.refresh();
         self.visible = false;
         self.quick_look = false;
+        self.search_focused = false;
         vec![
             UiEffect::CopyAndHide {
                 clip,
                 plain_text,
                 pop_stack_pos,
+                show_generation: self.show_generation,
             },
-            self.placement_effect(),
         ]
     }
 
@@ -488,6 +511,12 @@ impl AppState {
         self.new_pinboard_draft.clear();
         self.refresh()?;
         Ok(pb)
+    }
+
+    pub fn rename_pinboard(&mut self, id: i64, name: &str, color: &str) -> Result<(), StoreError> {
+        self.store.rename_pinboard(id, name, color)?;
+        self.refresh()?;
+        Ok(())
     }
 
     pub fn delete_pinboard(&mut self, id: i64) -> Result<(), StoreError> {

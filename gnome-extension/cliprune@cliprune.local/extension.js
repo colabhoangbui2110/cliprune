@@ -1,5 +1,6 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import GObject from 'gi://GObject';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 
@@ -7,8 +8,53 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const MAX_TEXT_BYTES = 700 * 1024;
+const MAX_HTML_BYTES = 200 * 1024;
+const MAX_IPC_BYTES = 960 * 1024;
 const SECRET_HINT_MIME = 'x-kde-passwordManagerHint';
 const TEXT_DECODER = new TextDecoder('utf-8');
+const TEXT_ENCODER = new TextEncoder();
+
+const BoundedOutputStream = GObject.registerClass(
+    class BoundedOutputStream extends Gio.OutputStream {
+        _init(maxBytes) {
+            super._init();
+            this._maxBytes = maxBytes;
+            this._total = 0;
+            this._chunks = [];
+            this._overflow = false;
+        }
+
+        vfunc_write_fn(buffer, _cancellable) {
+            const len = buffer.length;
+            this._total += len;
+            if (this._total > this._maxBytes) {
+                this._overflow = true;
+                this._chunks = [];
+                throw new GLib.Error(
+                    Gio.IOErrorEnum,
+                    Gio.IOErrorEnum.FAILED,
+                    'clipboard payload exceeds limit'
+                );
+            }
+            this._chunks.push(buffer.slice());
+            return len;
+        }
+
+        takeBytes() {
+            if (this._overflow)
+                return null;
+            const out = new Uint8Array(this._total);
+            let offset = 0;
+            for (const c of this._chunks) {
+                out.set(c, offset);
+                offset += c.length;
+            }
+            this._chunks = [];
+            return out;
+        }
+    }
+);
 
 function runtimeDir() {
     return GLib.get_user_runtime_dir() || `/tmp/cliprune-${GLib.get_real_name()}`;
@@ -51,6 +97,8 @@ export default class ClipRuneBridgeExtension extends Extension {
         this._conn = null;
         this._inStream = null;
         this._outStream = null;
+        this._writeQueue = [];
+        this._writing = false;
         this._cancellable = new Gio.Cancellable();
         this._reconnectTimer = 0;
         this._backoffMs = 2000;
@@ -176,11 +224,11 @@ export default class ClipRuneBridgeExtension extends Extension {
                 y = wa.y + Math.round((wa.height - h) / 2);
             } else if (place.layout === 'floating_dock') {
                 w = Math.min(940, wa.width - 40);
-                h = place.quick_look ? Math.min(500, wa.height - 40) : 280;
+                h = (place.quick_look || place.modal_open) ? Math.min(540, wa.height - 40) : 280;
                 x = wa.x + Math.round((wa.width - w) / 2);
                 y = wa.y + wa.height - h - 16;
             } else {
-                h = Math.min(305, wa.height);
+                h = place.modal_open ? Math.min(540, wa.height - 40) : Math.min(305, wa.height);
                 x = wa.x;
                 y = wa.y + wa.height - h;
             }
@@ -196,6 +244,8 @@ export default class ClipRuneBridgeExtension extends Extension {
     _closeSocket() {
         this._inStream = null;
         this._outStream = null;
+        this._writeQueue = [];
+        this._writing = false;
         if (this._conn) {
             try {
                 this._conn.close(null);
@@ -276,30 +326,49 @@ export default class ClipRuneBridgeExtension extends Extension {
     _sendJson(obj) {
         if (!this._outStream)
             return;
-        try {
-            const payload = `${JSON.stringify(obj)}\n`;
-            this._outStream.write_all(payload, this._cancellable);
-        } catch (_e) {
-            this._closeSocket();
-            this._scheduleReconnect();
-        }
+        const payload = `${JSON.stringify(obj)}\n`;
+        const bytes = TEXT_ENCODER.encode(payload);
+        if (bytes.length > MAX_IPC_BYTES)
+            return;
+        this._writeQueue.push(new GLib.Bytes(bytes));
+        this._drainWriteQueue();
     }
 
-    _transferMime(mime) {
+    _drainWriteQueue() {
+        if (this._writing || !this._outStream || this._writeQueue.length === 0)
+            return;
+        this._writing = true;
+        const next = this._writeQueue.shift();
+        this._outStream.write_bytes_async(
+            next,
+            GLib.PRIORITY_DEFAULT,
+            this._cancellable,
+            (stream, res) => {
+                this._writing = false;
+                try {
+                    stream.write_bytes_finish(res);
+                    this._drainWriteQueue();
+                } catch (_e) {
+                    this._closeSocket();
+                    this._scheduleReconnect();
+                }
+            }
+        );
+    }
+
+    _transferMime(mime, maxBytes) {
         return new Promise((resolve) => {
-            const mem = Gio.MemoryOutputStream.new_resizable();
+            const bounded = new BoundedOutputStream(maxBytes);
             this._selection.transfer_async(
                 Meta.SelectionType.SELECTION_CLIPBOARD,
                 mime,
-                -1,
-                mem,
+                maxBytes + 1,
+                bounded,
                 this._cancellable,
                 (sel, res) => {
                     try {
                         sel.transfer_finish(res);
-                        mem.close(null);
-                        const gbytes = mem.steal_as_bytes();
-                        resolve(gbytes ? gbytes.toArray() : null);
+                        resolve(bounded.takeBytes());
                     } catch (_e) {
                         resolve(null);
                     }
@@ -332,7 +401,7 @@ export default class ClipRuneBridgeExtension extends Extension {
 
         if (hasMime(mimeTypes, SECRET_HINT_MIME)) {
             const secretMime = pickMime(mimeTypes, SECRET_HINT_MIME);
-            const raw = secretMime ? await this._transferMime(secretMime) : null;
+            const raw = secretMime ? await this._transferMime(secretMime, 256) : null;
             const hint = raw ? TEXT_DECODER.decode(raw).trim().toLowerCase() : '';
             if (hint === 'secret') {
                 this._sendJson({cmd: 'ingest', mime_types: mimeTypes, password_secret: true});
@@ -348,7 +417,7 @@ export default class ClipRuneBridgeExtension extends Extension {
 
         if (hasUri) {
             const uriMime = pickMime(mimeTypes, 'text/uri-list');
-            const raw = uriMime ? await this._transferMime(uriMime) : null;
+            const raw = uriMime ? await this._transferMime(uriMime, MAX_TEXT_BYTES) : null;
             if (!raw || raw.length === 0)
                 return;
             this._sendJson({
@@ -364,7 +433,7 @@ export default class ClipRuneBridgeExtension extends Extension {
 
         if (hasPng && !hasText) {
             const pngMime = pickMime(mimeTypes, 'image/png');
-            const raw = pngMime ? await this._transferMime(pngMime) : null;
+            const raw = pngMime ? await this._transferMime(pngMime, MAX_IMAGE_BYTES) : null;
             if (!raw || raw.length === 0 || raw.length > MAX_IMAGE_BYTES)
                 return;
             const dir = tempImageDir();
@@ -401,15 +470,15 @@ export default class ClipRuneBridgeExtension extends Extension {
                 || pickMime(mimeTypes, 'text/plain')
                 || pickMime(mimeTypes, 'UTF8_STRING')
                 || pickMime(mimeTypes, 'STRING');
-            const raw = txtMime ? await this._transferMime(txtMime) : null;
+            const raw = txtMime ? await this._transferMime(txtMime, MAX_TEXT_BYTES) : null;
             if (!raw || raw.length === 0)
                 return;
             const text = TEXT_DECODER.decode(raw);
             let html = null;
             if (hasMime(mimeTypes, 'text/html')) {
                 const htmlMime = pickMime(mimeTypes, 'text/html');
-                const hRaw = htmlMime ? await this._transferMime(htmlMime) : null;
-                if (hRaw && hRaw.length > 0 && hRaw.length <= 512 * 1024)
+                const hRaw = htmlMime ? await this._transferMime(htmlMime, MAX_HTML_BYTES) : null;
+                if (hRaw && hRaw.length > 0 && hRaw.length <= MAX_HTML_BYTES)
                     html = TEXT_DECODER.decode(hRaw);
             }
             this._sendJson({

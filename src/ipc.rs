@@ -53,6 +53,7 @@ pub enum IpcRequest {
     Settings,
     Pause,
     Resume,
+    PauseToggle,
     Status,
     Quit,
     ExtHello,
@@ -86,6 +87,7 @@ pub enum ExtPush {
     Place {
         layout: LayoutKind,
         quick_look: bool,
+        modal_open: bool,
         visible: bool,
     },
 }
@@ -154,7 +156,7 @@ pub fn default_temp_image_dir() -> PathBuf {
     runtime_base_dir().join("cliprune")
 }
 
-fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     Ok(())
@@ -194,7 +196,7 @@ pub struct IpcServer {
     stop: Arc<AtomicBool>,
     ext_writer: Arc<Mutex<Option<(u64, UnixStream)>>>,
     ext_connected: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl IpcServer {
@@ -265,7 +267,7 @@ impl IpcServer {
             stop,
             ext_writer,
             ext_connected,
-            thread: Some(thread),
+            thread: Mutex::new(Some(thread)),
         })
     }
 
@@ -286,22 +288,22 @@ impl IpcServer {
         self.ext_connected.load(Ordering::Relaxed)
     }
 
-    pub fn shutdown(mut self) {
+    pub fn shutdown_in_place(&self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.thread.take() {
+        if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = handle.join();
         }
         let _ = fs::remove_file(&self.socket_path);
+    }
+
+    pub fn shutdown(self) {
+        self.shutdown_in_place();
     }
 }
 
 impl Drop for IpcServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
-        }
-        let _ = fs::remove_file(&self.socket_path);
+        self.shutdown_in_place();
     }
 }
 

@@ -94,7 +94,7 @@ fn stack_tab_enter_and_shift_enter_always_pop_fifo_head_and_alt_pops_slot() {
     let fx = st.handle_key(ActionKey::Enter, 100);
     assert!(matches!(
         &fx[0],
-        UiEffect::CopyAndHide { clip, plain_text: false, pop_stack_pos: Some(_) }
+        UiEffect::CopyAndHide { clip, plain_text: false, pop_stack_pos: Some(_), .. }
             if clip.text_content.as_deref() == Some("first")
     ));
 
@@ -102,7 +102,7 @@ fn stack_tab_enter_and_shift_enter_always_pop_fifo_head_and_alt_pops_slot() {
     let fx2 = st.handle_key(ActionKey::ShiftEnter, 101);
     assert!(matches!(
         &fx2[0],
-        UiEffect::CopyAndHide { clip, plain_text: true, pop_stack_pos: Some(_) }
+        UiEffect::CopyAndHide { clip, plain_text: true, pop_stack_pos: Some(_), .. }
             if clip.text_content.as_deref() == Some("second")
     ));
 
@@ -110,7 +110,7 @@ fn stack_tab_enter_and_shift_enter_always_pop_fifo_head_and_alt_pops_slot() {
     let fx3 = st.handle_key(ActionKey::QuickSlot(1), 102);
     assert!(matches!(
         &fx3[0],
-        UiEffect::CopyAndHide { clip, plain_text: false, pop_stack_pos: Some(_) }
+        UiEffect::CopyAndHide { clip, plain_text: false, pop_stack_pos: Some(_), .. }
             if clip.text_content.as_deref() == Some("third")
     ));
 }
@@ -195,10 +195,12 @@ fn esc_unwinds_pin_picker_then_settings_then_quick_look_then_search_then_hide() 
     st.quick_look = true;
     st.search = "query".into();
 
-    assert!(st.handle_key(ActionKey::Escape, 1).is_empty());
+    let fx1 = st.handle_key(ActionKey::Escape, 1);
+    assert!(!fx1.iter().any(|e| matches!(e, UiEffect::HidePanel)));
     assert!(!st.pin_picker_open && st.settings_open);
 
-    assert!(st.handle_key(ActionKey::Escape, 2).is_empty());
+    let fx2 = st.handle_key(ActionKey::Escape, 2);
+    assert!(!fx2.iter().any(|e| matches!(e, UiEffect::HidePanel)));
     assert!(!st.settings_open && st.quick_look);
 
     let _ = st.handle_key(ActionKey::Escape, 3);
@@ -245,4 +247,70 @@ fn two_step_clear_history_preserves_pinboards() {
     st.clear_history_step(11);
     assert!(!st.confirm_clear_history);
     assert_eq!(st.store.counts().unwrap().0, 1);
+}
+
+#[test]
+fn open_modal_blocks_background_shortcuts_and_focus_search_emits_effect() {
+    let (_tmp, mut st) = make_state("modal-guard");
+    st.on_ingest(new_text("keep-me", 1), 1).unwrap();
+    st.on_ingest(new_text("keep-two", 2), 2).unwrap();
+
+    // FocusSearch emits UiEffect::FocusSearch
+    let fx = st.handle_key(ActionKey::FocusSearch, 10);
+    assert!(st.search_focused);
+    assert!(fx.iter().any(|e| matches!(e, UiEffect::FocusSearch)));
+
+    // Open settings emits SyncPlacement with modal_open: true and blocks clip actions
+    let fx_open = st.handle_key(ActionKey::OpenSettings, 11);
+    assert!(st.settings_open);
+    assert!(fx_open.iter().any(|e| matches!(e, UiEffect::SyncPlacement { modal_open: true, .. })));
+
+    assert!(st.handle_key(ActionKey::Delete, 12).is_empty());
+    assert!(st.handle_key(ActionKey::Enter, 13).is_empty());
+    assert!(st.handle_key(ActionKey::CtrlS, 14).is_empty());
+    assert!(st.handle_key(ActionKey::QuickSlot(1), 15).is_empty());
+    assert!(st.handle_key(ActionKey::Right, 16).is_empty());
+    assert_eq!(st.selected_index, 0);
+    assert_eq!(st.store.counts().unwrap(), (2, 0, 0));
+
+    // Closing settings emits modal_open: false
+    let fx_close = st.handle_key(ActionKey::Escape, 17);
+    assert!(!st.settings_open);
+    assert!(fx_close.iter().any(|e| matches!(e, UiEffect::SyncPlacement { modal_open: false, .. })));
+}
+
+#[test]
+fn rename_pinboard_updates_name_and_color() {
+    let (_tmp, mut st) = make_state("rename-pb");
+    let id = st.pinboards[0].id;
+    st.rename_pinboard(id, "Rust Snippets", "#ec4899").unwrap();
+    let updated = st.pinboards.iter().find(|p| p.id == id).unwrap();
+    assert_eq!(updated.name, "Rust Snippets");
+    assert_eq!(updated.color, "#ec4899");
+}
+
+#[test]
+fn toggle_visibility_uses_serialized_state_and_generation_counter() {
+    let (_tmp, mut st) = make_state("gen");
+    assert!(!st.visible);
+    assert_eq!(st.show_generation, 0);
+
+    let fx1 = st.on_show(100, None);
+    assert!(st.visible);
+    let g1 = st.show_generation;
+    assert_eq!(g1, 1);
+    assert!(fx1.iter().any(|e| matches!(e, UiEffect::SyncPlacement { visible: true, .. })));
+
+    let fx2 = st.on_hide();
+    assert!(!st.visible);
+    assert!(fx2.iter().any(|e| matches!(e, UiEffect::HidePanel)));
+
+    // Re-opening bumps generation so a stale delayed hide from g1 cannot hide g2
+    st.on_show(120, None);
+    assert_eq!(st.show_generation, 2);
+    assert!(!st.should_apply_delayed_hide(g1));
+    assert!(!st.should_apply_delayed_hide(2));
+    st.on_hide();
+    assert!(!st.should_apply_delayed_hide(g1));
+    assert!(st.should_apply_delayed_hide(2));
 }
