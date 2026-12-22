@@ -369,8 +369,9 @@ export default class ClipRuneBridgeExtension extends Extension {
 
         let mimeTypes = [];
         try {
-            mimeTypes = this._selection.get_mime_types(Meta.SelectionType.SELECTION_CLIPBOARD) || [];
-        } catch (_e) {
+            mimeTypes = this._selection.get_mimetypes(Meta.SelectionType.SELECTION_CLIPBOARD) || [];
+        } catch (err) {
+            console.error('[ClipRune] get_mimetypes failed:', err);
             return;
         }
         if (mimeTypes.length === 0)
@@ -438,7 +439,9 @@ export default class ClipRuneBridgeExtension extends Extension {
                     source_app_id: sourceAppId,
                     password_secret: false,
                 });
-            } catch (_e) {}
+            } catch (err) {
+                console.error('[ClipRune] failed to save temp image:', err);
+            }
             return;
         }
 
