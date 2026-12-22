@@ -32,7 +32,9 @@ function isClipRuneWindow(win) {
     const wm = (win.get_wm_class?.() || '').toLowerCase();
     const gtkId = (win.get_gtk_application_id?.() || '').toLowerCase();
     const title = (win.get_title?.() || '').toLowerCase();
-    return wm === 'cliprune' || gtkId === 'cliprune' || title === 'cliprune';
+    return wm === 'cliprune' || wm.includes('cliprune')
+        || gtkId === 'cliprune' || gtkId.includes('cliprune')
+        || title === 'cliprune';
 }
 
 function hasMime(mimes, target) {
@@ -73,6 +75,8 @@ export default class ClipRuneBridgeExtension extends Extension {
         this._winSignals = [];
 
         this._placeTimer = 0;
+        this._settleTimer = 0;
+        this._placing = false;
         this._selection = global.display.get_selection();
         this._selHandlerId = this._selection.connect(
             'owner-changed',
@@ -84,6 +88,14 @@ export default class ClipRuneBridgeExtension extends Extension {
 
         this._winCreatedId = global.display.connect('window-created', (_d, win) => {
             this._maybeTrackWindow(win);
+        });
+        this._wmMapId = global.window_manager.connect('map', (_wm, actor) => {
+            const w = actor?.meta_window || actor?.get_meta_window?.();
+            if (w && isClipRuneWindow(w)) {
+                this._maybeTrackWindow(w);
+                if (this._lastPlacement.visible)
+                    this._schedulePlacement(this._lastPlacement);
+            }
         });
         this._focusWinId = global.display.connect('notify::focus-window', () => {
             const w = global.display.get_focus_window();
@@ -110,6 +122,10 @@ export default class ClipRuneBridgeExtension extends Extension {
             GLib.source_remove(this._placeTimer);
             this._placeTimer = 0;
         }
+        if (this._settleTimer) {
+            GLib.source_remove(this._settleTimer);
+            this._settleTimer = 0;
+        }
         if (this._selHandlerId) {
             this._selection.disconnect(this._selHandlerId);
             this._selHandlerId = 0;
@@ -117,6 +133,10 @@ export default class ClipRuneBridgeExtension extends Extension {
         if (this._winCreatedId) {
             global.display.disconnect(this._winCreatedId);
             this._winCreatedId = 0;
+        }
+        if (this._wmMapId) {
+            global.window_manager.disconnect(this._wmMapId);
+            this._wmMapId = 0;
         }
         if (this._focusWinId) {
             global.display.disconnect(this._focusWinId);
@@ -151,19 +171,49 @@ export default class ClipRuneBridgeExtension extends Extension {
         });
     }
 
+    _scheduleSettlePosition() {
+        if (this._settleTimer)
+            GLib.source_remove(this._settleTimer);
+        this._settleTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 60, () => {
+            this._settleTimer = 0;
+            this._repositionOnly(this._lastPlacement);
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _findOrTrackClipWindow() {
+        if (this._clipWindow && this._clipWindow.get_compositor_private?.())
+            return this._clipWindow;
+        for (const actor of global.get_window_actors()) {
+            const w = actor.get_meta_window?.();
+            if (isClipRuneWindow(w)) {
+                this._maybeTrackWindow(w);
+                if (w.get_compositor_private?.())
+                    return w;
+            }
+        }
+        return null;
+    }
+
     _maybeTrackWindow(win) {
         if (!isClipRuneWindow(win))
+            return;
+        if (this._clipWindow === win)
             return;
         this._disconnectTrackedWindow();
         this._clipWindow = win;
         this._winSignals.push(win.connect('shown', () => {
             this._schedulePlacement(this._lastPlacement);
         }));
+        this._winSignals.push(win.connect('size-changed', () => {
+            if (!this._placing && this._lastPlacement.visible)
+                this._scheduleSettlePosition();
+        }));
         this._winSignals.push(win.connect('unmanaged', () => {
             this._disconnectTrackedWindow();
             this._restorePrevFocus();
         }));
-        if (win.get_compositor_private?.())
+        if (win.get_compositor_private?.() && this._lastPlacement.visible)
             this._schedulePlacement(this._lastPlacement);
     }
 
@@ -178,58 +228,98 @@ export default class ClipRuneBridgeExtension extends Extension {
         }
     }
 
-    _applyPlacement(place) {
-        this._lastPlacement = place;
-        if (!place.visible) {
-            this._restorePrevFocus();
-            return;
+    _computeCoords(place, wa, measuredW, measuredH) {
+        let x = wa.x;
+        let y = wa.y;
+        const maxW = Math.max(420, wa.width - 32);
+        const maxH = Math.max(240, wa.height - 32);
+        let w = wa.width;
+        let h = Math.min(368, wa.height);
+
+        if (place.layout === 'spotlight') {
+            w = measuredW || Math.min(place.width || 1060, maxW);
+            h = measuredH || Math.min(place.height || 640, maxH);
+            x = wa.x + Math.round((wa.width - w) / 2);
+            y = wa.y + Math.round((wa.height - h) / 2);
+        } else if (place.layout === 'floating_dock') {
+            const edge = place.dock_edge || 'bottom';
+            if (edge === 'left' || edge === 'right') {
+                const defaultW = place.modal_open ? 720 : (place.quick_look ? 900 : 400);
+                const defaultH = place.modal_open ? 620 : 760;
+                w = measuredW || Math.min(place.width || defaultW, maxW);
+                h = measuredH || Math.min(place.height || defaultH, maxH);
+                x = edge === 'left' ? wa.x + 14 : wa.x + wa.width - w - 14;
+                y = wa.y + Math.round((wa.height - h) / 2);
+            } else {
+                const defaultH = (place.quick_look || place.modal_open) ? 660 : 356;
+                w = measuredW || Math.min(place.width || 1240, maxW);
+                h = measuredH || Math.min(place.height || defaultH, maxH);
+                x = wa.x + Math.round((wa.width - w) / 2);
+                y = edge === 'top' ? wa.y + 14 : wa.y + wa.height - h - 14;
+            }
+        } else {
+            const defaultH = place.modal_open ? 620 : 368;
+            w = wa.width;
+            h = measuredH || Math.min(place.height || defaultH, place.modal_open ? maxH : wa.height);
+            x = wa.x;
+            y = wa.y + wa.height - h;
         }
-        const win = this._clipWindow;
-        if (!win || !win.get_compositor_private?.())
+        return {x, y, w, h};
+    }
+
+    _repositionOnly(place) {
+        if (!place.visible)
+            return;
+        const win = this._findOrTrackClipWindow();
+        if (!win)
             return;
         try {
             const monitor = Main.layoutManager.currentMonitor
                 ? Main.layoutManager.currentMonitor.index
                 : Main.layoutManager.primaryIndex;
             const wa = Main.layoutManager.getWorkAreaForMonitor(monitor);
-            let x = wa.x;
-            let y = wa.y;
-            let w = wa.width;
-            let h = Math.min(368, wa.height);
-            const maxW = Math.max(420, wa.width - 32);
-            const maxH = Math.max(240, wa.height - 32);
-
-            if (place.layout === 'spotlight') {
-                w = Math.min(place.width || 1060, maxW);
-                h = Math.min(place.height || 640, maxH);
-                x = wa.x + Math.round((wa.width - w) / 2);
-                y = wa.y + Math.round((wa.height - h) / 2);
-            } else if (place.layout === 'floating_dock') {
-                const edge = place.dock_edge || 'bottom';
-                if (edge === 'left' || edge === 'right') {
-                    const defaultW = place.modal_open ? 720 : (place.quick_look ? 900 : 400);
-                    const defaultH = place.modal_open ? 620 : 760;
-                    w = Math.min(place.width || defaultW, maxW);
-                    h = Math.min(place.height || defaultH, maxH);
-                    x = edge === 'left' ? wa.x + 14 : wa.x + wa.width - w - 14;
-                    y = wa.y + Math.round((wa.height - h) / 2);
-                } else {
-                    const defaultH = (place.quick_look || place.modal_open) ? 660 : 356;
-                    w = Math.min(place.width || 1240, maxW);
-                    h = Math.min(place.height || defaultH, maxH);
-                    x = wa.x + Math.round((wa.width - w) / 2);
-                    y = edge === 'top' ? wa.y + 14 : wa.y + wa.height - h - 14;
-                }
-            } else {
-                const defaultH = place.modal_open ? 620 : 368;
-                h = Math.min(place.height || defaultH, place.modal_open ? maxH : wa.height);
-                x = wa.x;
-                y = wa.y + wa.height - h;
+            const rect = win.get_frame_rect();
+            const {x, y} = this._computeCoords(place, wa, rect.width, rect.height);
+            this._placing = true;
+            try {
+                win.move_frame(true, x, y);
+            } finally {
+                this._placing = false;
             }
+        } catch (_e) {
+            // Best-effort reposition.
+        }
+    }
 
-            win.make_above();
-            win.move_resize_frame(true, x, y, w, h);
-            win.activate(global.get_current_time());
+    _applyPlacement(place) {
+        this._lastPlacement = place;
+        if (!place.visible) {
+            if (this._settleTimer) {
+                GLib.source_remove(this._settleTimer);
+                this._settleTimer = 0;
+            }
+            this._restorePrevFocus();
+            return;
+        }
+        const win = this._findOrTrackClipWindow();
+        if (!win)
+            return;
+        try {
+            const monitor = Main.layoutManager.currentMonitor
+                ? Main.layoutManager.currentMonitor.index
+                : Main.layoutManager.primaryIndex;
+            const wa = Main.layoutManager.getWorkAreaForMonitor(monitor);
+            const {x, y, w, h} = this._computeCoords(place, wa, 0, 0);
+            this._placing = true;
+            try {
+                win.make_above();
+                win.move_resize_frame(true, x, y, w, h);
+                win.move_frame(true, x, y);
+                win.activate(global.get_current_time());
+            } finally {
+                this._placing = false;
+            }
+            this._scheduleSettlePosition();
         } catch (_e) {
             // Best-effort placement.
         }

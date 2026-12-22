@@ -614,6 +614,7 @@ fn run_daemon(show_on_start: bool) -> i32 {
     let server_dispatch = Arc::clone(&dispatch_req);
     let server_handle = handle.clone();
     let server_dc = Arc::clone(&data_control_active);
+    let server_ipc = Arc::clone(&ipc_slot);
     let event_fn: Arc<dyn Fn(ServerEvent) + Send + Sync> = Arc::new(move |ev| match ev {
         ServerEvent::Command { req, reply } => {
             let resp = server_dispatch(req);
@@ -628,8 +629,34 @@ fn run_daemon(show_on_start: bool) -> i32 {
             } else {
                 BridgeStatus::Unavailable
             };
+            let push_ipc = Arc::clone(&server_ipc);
             server_handle.update(move |s, _| {
                 s.app.bridge_status = status;
+                if connected
+                    && let Some(server) =
+                        push_ipc.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                {
+                    let layout = s.app.settings.layout;
+                    let dock_edge = s.app.settings.dock_edge;
+                    let quick_look = s.app.quick_look;
+                    let modal_open = s.app.settings_open || s.app.pin_picker_open;
+                    let visible = s.app.visible;
+                    let (w, h) =
+                        target_size_for_placement(layout, dock_edge, quick_look, modal_open);
+                    let width = match layout {
+                        LayoutKind::BottomStrip => None,
+                        LayoutKind::Spotlight | LayoutKind::FloatingDock => Some(w as u32),
+                    };
+                    server.push_to_extension(&ExtPush::Place {
+                        layout,
+                        dock_edge,
+                        quick_look,
+                        modal_open,
+                        visible,
+                        width,
+                        height: Some(h as u32),
+                    });
+                }
             });
         }
     });
