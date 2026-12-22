@@ -1,0 +1,170 @@
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use cliprune::ipc::{
+    ExtPush, IpcError, IpcRequest, IpcResponse, IpcServer, MAX_IPC_LINE_BYTES, ServerEvent,
+    send_request,
+};
+use cliprune::store::LayoutKind;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cliprune-ipc-{prefix}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn round_trips_commands_and_enforces_0600_mode() {
+    let tmp = TempDir::new("rt");
+    let sock = tmp.0.join("cliprune.sock");
+    let server = IpcServer::bind(&sock, |ev| {
+        if let ServerEvent::Command { req, reply } = ev {
+            let msg = match req {
+                IpcRequest::Toggle => "toggled",
+                IpcRequest::Status => "running",
+                IpcRequest::StackNext => "popped",
+                _ => "other",
+            };
+            let _ = reply.send(IpcResponse {
+                ok: true,
+                message: Some(msg.to_string()),
+                data: None,
+            });
+        }
+    })
+    .unwrap();
+
+    let mode = fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    assert_eq!(
+        send_request(&sock, &IpcRequest::Toggle).unwrap().message.as_deref(),
+        Some("toggled")
+    );
+    assert_eq!(
+        send_request(&sock, &IpcRequest::Status).unwrap().message.as_deref(),
+        Some("running")
+    );
+    assert_eq!(
+        send_request(&sock, &IpcRequest::StackNext).unwrap().message.as_deref(),
+        Some("popped")
+    );
+    server.shutdown();
+    assert!(!sock.exists());
+}
+
+#[test]
+fn recovers_stale_socket_preserves_live_and_rejects_bad_lines() {
+    let tmp = TempDir::new("stale");
+    let sock = tmp.0.join("cliprune.sock");
+
+    // Leave a stale socket file on disk (drop closes listener fd without unlinking path).
+    {
+        let _stale = UnixListener::bind(&sock).unwrap();
+    }
+    assert!(sock.exists());
+
+    let server = IpcServer::bind(&sock, |ev| {
+        if let ServerEvent::Command { reply, .. } = ev {
+            let _ = reply.send(IpcResponse::ok());
+        }
+    })
+    .unwrap();
+
+    // Second bind on live socket must fail with AlreadyRunning and leave live server intact.
+    assert!(matches!(
+        IpcServer::bind(&sock, |_| {}),
+        Err(IpcError::AlreadyRunning(_))
+    ));
+
+    // Malformed JSON line returns ok:false.
+    {
+        let mut s = UnixStream::connect(&sock).unwrap();
+        s.write_all(b"{bad json\n").unwrap();
+        let mut line = String::new();
+        BufReader::new(s).read_line(&mut line).unwrap();
+        let resp: IpcResponse = serde_json::from_str(&line).unwrap();
+        assert!(!resp.ok);
+    }
+
+    // Oversized (>1 MB) line returns ok:false without killing server.
+    {
+        let mut s = UnixStream::connect(&sock).unwrap();
+        let mut huge = vec![b'a'; MAX_IPC_LINE_BYTES + 128];
+        huge.push(b'\n');
+        let _ = s.write_all(&huge);
+        let _ = s.flush();
+        let mut line = String::new();
+        BufReader::new(s).read_line(&mut line).unwrap();
+        let resp: IpcResponse = serde_json::from_str(&line).unwrap();
+        assert!(!resp.ok);
+    }
+
+    assert!(send_request(&sock, &IpcRequest::Status).unwrap().ok);
+    server.shutdown();
+}
+
+#[test]
+fn extension_hello_receives_place_push_and_tracks_disconnect() {
+    let tmp = TempDir::new("ext");
+    let sock = tmp.0.join("cliprune.sock");
+    let server = IpcServer::bind(&sock, |_| {}).unwrap();
+    assert!(!server.extension_connected());
+
+    let mut ext = UnixStream::connect(&sock).unwrap();
+    ext.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    ext.write_all(b"{\"cmd\":\"ext-hello\"}\n").unwrap();
+    ext.flush().unwrap();
+
+    let mut reader = BufReader::new(ext.try_clone().unwrap());
+    let mut ack = String::new();
+    reader.read_line(&mut ack).unwrap();
+    let ack_resp: IpcResponse = serde_json::from_str(&ack).unwrap();
+    assert!(ack_resp.ok);
+    assert!(server.extension_connected());
+
+    let push = ExtPush::Place {
+        layout: LayoutKind::FloatingDock,
+        quick_look: true,
+        visible: true,
+    };
+    server.push_to_extension(&push);
+
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let decoded: ExtPush = serde_json::from_str(&line).unwrap();
+    assert_eq!(decoded, push);
+
+    drop(reader);
+    drop(ext);
+    // Give listener thread a moment to observe EOF.
+    for _ in 0..40 {
+        if !server.extension_connected() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!server.extension_connected());
+    server.shutdown();
+}
