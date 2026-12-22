@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use cliprune::classify::{ClipKind, sha256_hex};
 use cliprune::state::{ActionKey, AppState, BLUR_GRACE_MS, BridgeStatus, UiEffect};
-use cliprune::store::{DockEdge, LayoutKind, NewClip, QueryTab, Store};
+use cliprune::store::{DockEdge, LayoutKind, NewClip, QueryTab, SecretFilter, Store, TimeFilter};
 
 struct TempDir(PathBuf);
 
@@ -451,4 +451,99 @@ fn auto_mask_and_reveal_reset_on_hide() {
     assert!(!st.is_revealed(42));
     st.set_auto_mask(false);
     assert!(!st.settings.auto_mask);
+}
+
+#[test]
+fn filter_panel_modal_shortcuts_escape_and_clear_filters() {
+    let (_tmp, mut st) = make_state("filter-panel");
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+
+    st.on_ingest(
+        NewClip {
+            hash: sha256_hex(b"sk-proj-secret1234567890abcdef"),
+            kind: ClipKind::Text,
+            text_content: Some("OPENAI_API_KEY=sk-proj-secret1234567890abcdef".into()),
+            html_content: None,
+            image_bytes: None,
+            image_width: None,
+            image_height: None,
+            source_app: Some("Terminal".into()),
+            source_app_id: None,
+            preview_meta: String::new(),
+            copied_at: now_ms - 60_000,
+        },
+        now_ms,
+    )
+    .unwrap();
+    st.on_ingest(new_text("old-item", now_ms - 3 * 86_400_000), now_ms)
+        .unwrap();
+    let old_id = st
+        .clips
+        .iter()
+        .find(|c| c.text_content.as_deref() == Some("old-item"))
+        .unwrap()
+        .id;
+    let board_id = st.pinboards[0].id;
+    st.toggle_pin(old_id, board_id, now_ms).unwrap();
+
+    // Open filter panel via shortcut -> modal_open: true and blocks background keys.
+    st.on_show(now_ms, None);
+    st.on_focus_gained();
+    let fx_open = st.handle_key(ActionKey::ToggleFilterPanel, now_ms + 300);
+    assert!(st.filter_panel_open);
+    assert!(fx_open.iter().any(|e| matches!(
+        e,
+        UiEffect::SyncPlacement {
+            modal_open: true,
+            ..
+        }
+    )));
+    assert!(st.handle_key(ActionKey::Delete, now_ms + 301).is_empty());
+    assert!(st.handle_key(ActionKey::Enter, now_ms + 302).is_empty());
+    assert!(st.handle_blur(now_ms + BLUR_GRACE_MS + 500).is_empty());
+    assert_eq!(st.store.counts().unwrap().0, 2);
+
+    // Escape closes filter panel before hiding.
+    let fx_esc = st.handle_key(ActionKey::Escape, now_ms + 303);
+    assert!(!st.filter_panel_open);
+    assert!(fx_esc.iter().any(|e| matches!(
+        e,
+        UiEffect::SyncPlacement {
+            modal_open: false,
+            ..
+        }
+    )));
+
+    // Secret, source, tag, pinned-only, and time filters work & count properly.
+    st.toggle_secret_only();
+    assert_eq!(st.secret_filter, SecretFilter::OnlySecret);
+    assert_eq!(st.clips.len(), 1);
+    assert_eq!(st.advanced_filter_count(), 1);
+
+    st.set_source_filter(Some("Terminal".into()));
+    assert_eq!(st.clips.len(), 1);
+    assert_eq!(st.advanced_filter_count(), 2);
+
+    st.set_secret_filter(SecretFilter::All);
+    st.set_source_filter(None);
+    st.set_tag_filter(Some(board_id));
+    assert_eq!(st.clips.len(), 1);
+    assert_eq!(st.clips[0].id, old_id);
+
+    st.toggle_pinned_only();
+    assert!(st.pinned_only);
+    assert_eq!(st.clips.len(), 1);
+
+    st.set_time_filter(TimeFilter::Today);
+    assert_eq!(st.clips.len(), 0);
+    assert!(st.has_active_filters());
+    assert_eq!(st.advanced_filter_count(), 3);
+
+    st.clear_filters();
+    assert!(!st.has_active_filters());
+    assert_eq!(st.advanced_filter_count(), 0);
+    assert_eq!(st.clips.len(), 2);
 }

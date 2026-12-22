@@ -2,8 +2,8 @@ use std::collections::HashSet;
 
 use crate::classify::{ClipKind, sha256_hex};
 use crate::store::{
-    AutoPasteMode, Clip, ClipQuery, DockEdge, LayoutKind, NewClip, Pinboard, QueryTab, Settings,
-    Store, StoreError, ThemeMode,
+    AutoPasteMode, Clip, ClipQuery, DockEdge, LayoutKind, NewClip, Pinboard, QueryTab,
+    SecretFilter, Settings, Store, StoreError, ThemeMode, TimeFilter,
 };
 
 pub const BLUR_GRACE_MS: i64 = 250;
@@ -108,6 +108,7 @@ pub enum ActionKey {
     CtrlS,
     CtrlShiftS,
     ToggleMultiSelect,
+    ToggleFilterPanel,
     OpenSettings,
     Delete,
     Escape,
@@ -122,14 +123,21 @@ pub struct AppState {
     pub settings: Settings,
     pub tab: QueryTab,
     pub type_filter: Option<ClipKind>,
+    pub source_filter: Option<String>,
+    pub tag_filter: Option<i64>,
+    pub pinned_only: bool,
+    pub secret_filter: SecretFilter,
+    pub time_filter: TimeFilter,
     pub search: String,
     pub search_focused: bool,
     pub clips: Vec<Clip>,
     pub pinboards: Vec<Pinboard>,
+    pub available_sources: Vec<String>,
     pub selected_index: usize,
     pub quick_look: bool,
     pub settings_open: bool,
     pub pin_picker_open: bool,
+    pub filter_panel_open: bool,
     pub confirm_clear_history: bool,
     pub stack_recording: bool,
     pub selected_clip_ids: Vec<i64>,
@@ -158,14 +166,21 @@ impl AppState {
             settings,
             tab: QueryTab::History,
             type_filter: None,
+            source_filter: None,
+            tag_filter: None,
+            pinned_only: false,
+            secret_filter: SecretFilter::All,
+            time_filter: TimeFilter::All,
             search: String::new(),
             search_focused: false,
             clips: Vec::new(),
             pinboards: Vec::new(),
+            available_sources: Vec::new(),
             selected_index: 0,
             quick_look: false,
             settings_open: false,
             pin_picker_open: false,
+            filter_panel_open: false,
             confirm_clear_history: false,
             stack_recording: false,
             selected_clip_ids: Vec::new(),
@@ -192,9 +207,27 @@ impl AppState {
         {
             self.tab = QueryTab::History;
         }
+        if let Some(tid) = self.tag_filter
+            && !self.pinboards.iter().any(|p| p.id == tid)
+        {
+            self.tag_filter = None;
+        }
+        self.available_sources = self.store.list_source_apps()?;
+        let since_ms = self.time_filter.duration_ms().map(|dur| {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            now_ms.saturating_sub(dur)
+        });
         self.clips = self.store.list_clips(&ClipQuery {
             tab: self.tab.clone(),
             kind: self.type_filter,
+            source_app: self.source_filter.clone(),
+            pinboard_id: self.tag_filter,
+            pinned_only: self.pinned_only,
+            secret: self.secret_filter,
+            since_ms,
             search: self.search.clone(),
         })?;
         self.counts = self.store.counts()?;
@@ -217,11 +250,87 @@ impl AppState {
         }
     }
 
+    pub fn has_open_modal(&self) -> bool {
+        self.settings_open || self.pin_picker_open || self.filter_panel_open
+    }
+
+    pub fn advanced_filter_count(&self) -> usize {
+        usize::from(self.source_filter.is_some())
+            + usize::from(self.tag_filter.is_some())
+            + usize::from(self.pinned_only)
+            + usize::from(self.secret_filter != SecretFilter::All)
+            + usize::from(self.time_filter != TimeFilter::All)
+    }
+
+    pub fn has_active_filters(&self) -> bool {
+        !self.search.is_empty() || self.type_filter.is_some() || self.advanced_filter_count() > 0
+    }
+
     pub fn clear_filters(&mut self) {
         self.search.clear();
         self.type_filter = None;
+        self.source_filter = None;
+        self.tag_filter = None;
+        self.pinned_only = false;
+        self.secret_filter = SecretFilter::All;
+        self.time_filter = TimeFilter::All;
         self.selected_index = 0;
         let _ = self.refresh();
+    }
+
+    pub fn set_source_filter(&mut self, source: Option<String>) {
+        self.source_filter = source;
+        self.selected_index = 0;
+        let _ = self.refresh();
+    }
+
+    pub fn set_tag_filter(&mut self, pinboard_id: Option<i64>) {
+        self.tag_filter = pinboard_id;
+        self.selected_index = 0;
+        let _ = self.refresh();
+    }
+
+    pub fn toggle_pinned_only(&mut self) {
+        self.pinned_only = !self.pinned_only;
+        self.selected_index = 0;
+        let _ = self.refresh();
+    }
+
+    pub fn set_secret_filter(&mut self, secret: SecretFilter) {
+        self.secret_filter = secret;
+        self.selected_index = 0;
+        let _ = self.refresh();
+    }
+
+    pub fn toggle_secret_only(&mut self) {
+        self.secret_filter = if self.secret_filter == SecretFilter::OnlySecret {
+            SecretFilter::All
+        } else {
+            SecretFilter::OnlySecret
+        };
+        self.selected_index = 0;
+        let _ = self.refresh();
+    }
+
+    pub fn set_time_filter(&mut self, time: TimeFilter) {
+        self.time_filter = time;
+        self.selected_index = 0;
+        let _ = self.refresh();
+    }
+
+    pub fn toggle_filter_panel(&mut self) -> Vec<UiEffect> {
+        self.filter_panel_open = !self.filter_panel_open;
+        if self.filter_panel_open {
+            self.settings_open = false;
+            self.pin_picker_open = false;
+            self.confirm_clear_history = false;
+        }
+        vec![self.placement_effect()]
+    }
+
+    pub fn close_filter_panel(&mut self) -> Vec<UiEffect> {
+        self.filter_panel_open = false;
+        vec![self.placement_effect()]
     }
 
     pub fn close_settings(&mut self) -> Vec<UiEffect> {
@@ -233,6 +342,7 @@ impl AppState {
     pub fn open_pin_picker(&mut self) -> Vec<UiEffect> {
         self.pin_picker_open = true;
         self.settings_open = false;
+        self.filter_panel_open = false;
         self.confirm_clear_history = false;
         vec![self.placement_effect()]
     }
@@ -403,7 +513,7 @@ impl AppState {
             layout: self.settings.layout,
             dock_edge: self.settings.dock_edge,
             quick_look: self.quick_look,
-            modal_open: self.settings_open || self.pin_picker_open,
+            modal_open: self.has_open_modal(),
             visible: self.visible,
         }
     }
@@ -426,6 +536,7 @@ impl AppState {
         self.selected_index = 0;
         self.search_focused = false;
         self.pin_picker_open = false;
+        self.filter_panel_open = false;
         self.confirm_clear_history = false;
         if let Some(t) = tab {
             self.tab = t;
@@ -443,6 +554,7 @@ impl AppState {
         self.has_focused = false;
         self.settings_open = false;
         self.pin_picker_open = false;
+        self.filter_panel_open = false;
         self.confirm_clear_history = false;
         self.quick_look = false;
         self.selected_clip_ids.clear();
@@ -483,6 +595,10 @@ impl AppState {
             return Vec::new();
         }
         if self.settings_open && !matches!(key, ActionKey::Escape | ActionKey::OpenSettings) {
+            return Vec::new();
+        }
+        if self.filter_panel_open && !matches!(key, ActionKey::Escape | ActionKey::ToggleFilterPanel)
+        {
             return Vec::new();
         }
 
@@ -546,6 +662,9 @@ impl AppState {
             ActionKey::CtrlP => {
                 if self.selected_clip().is_some() || self.pin_picker_open {
                     self.pin_picker_open = !self.pin_picker_open;
+                    if self.pin_picker_open {
+                        self.filter_panel_open = false;
+                    }
                     return vec![self.placement_effect()];
                 }
                 Vec::new()
@@ -562,11 +681,13 @@ impl AppState {
                 self.toggle_multi_select_at(self.selected_index, now_ms);
                 Vec::new()
             }
+            ActionKey::ToggleFilterPanel => self.toggle_filter_panel(),
             ActionKey::OpenSettings => {
                 self.settings_open = !self.settings_open;
                 self.confirm_clear_history = false;
                 if self.settings_open {
                     self.pin_picker_open = false;
+                    self.filter_panel_open = false;
                 }
                 vec![self.placement_effect()]
             }
@@ -606,6 +727,10 @@ impl AppState {
                 if self.settings_open {
                     self.settings_open = false;
                     self.confirm_clear_history = false;
+                    return vec![self.placement_effect()];
+                }
+                if self.filter_panel_open {
+                    self.filter_panel_open = false;
                     return vec![self.placement_effect()];
                 }
                 if self.quick_look {
@@ -669,8 +794,7 @@ impl AppState {
     pub fn handle_blur(&mut self, now_ms: i64) -> Vec<UiEffect> {
         if !self.visible
             || !self.has_focused
-            || self.settings_open
-            || self.pin_picker_open
+            || self.has_open_modal()
             || now_ms.saturating_sub(self.last_shown_at_ms) < BLUR_GRACE_MS
         {
             return Vec::new();

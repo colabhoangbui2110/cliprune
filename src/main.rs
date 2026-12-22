@@ -661,7 +661,7 @@ fn run_daemon(show_on_start: bool) -> i32 {
                     let layout = s.app.settings.layout;
                     let dock_edge = s.app.settings.dock_edge;
                     let quick_look = s.app.quick_look;
-                    let modal_open = s.app.settings_open || s.app.pin_picker_open;
+                    let modal_open = s.app.has_open_modal();
                     let visible = s.app.visible;
                     let (w, h) =
                         target_size_for_placement(layout, dock_edge, quick_look, modal_open);

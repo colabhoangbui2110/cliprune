@@ -14,7 +14,10 @@ use crate::classify::{
     parse_file_uris, sha256_hex, source_display_name, truncate_chars,
 };
 use crate::state::{ActionKey, AppState, UiEffect};
-use crate::store::{AutoPasteMode, Clip, DockEdge, LayoutKind, NewClip, QueryTab, ThemeMode};
+use crate::store::{
+    AutoPasteMode, Clip, DockEdge, LayoutKind, NewClip, QueryTab, SecretFilter, ThemeMode,
+    TimeFilter,
+};
 
 const PINBOARD_COLORS: [&str; 6] = [
     "#8b5cf6", "#10b981", "#3b82f6", "#f97316", "#ec4899", "#eab308",
@@ -806,7 +809,20 @@ fn filter_chips(s: &UiModel, p: Palette) -> El {
                 .on_press(move |m: &mut UiModel| m.app.set_type_filter(kind)),
         );
     }
-    r
+    let secret_accent = hex_or("#f59e0b", p.accent);
+    r.child(el().w(1.0).h(14.0).mx(2.0).fill(p.border_strong))
+        .child(
+            pill_button_h(
+                "filter-secret-quick",
+                "🔒 Secret",
+                s.app.secret_filter == SecretFilter::OnlySecret,
+                secret_accent,
+                p,
+                24.0,
+                11.5,
+            )
+            .on_press(|m: &mut UiModel| m.app.toggle_secret_only()),
+        )
 }
 
 fn context_subbar(s: &UiModel, p: Palette, compact: bool) -> El {
@@ -944,32 +960,57 @@ fn context_subbar(s: &UiModel, p: Palette, compact: bool) -> El {
             .child(text(hint).font(TextStyle::new(11.0, 400.0)).color(p.muted));
     }
 
-    let has_filter = s.app.type_filter.is_some() || !s.app.search.is_empty();
-    let right = if has_filter {
-        el().key("clear-filters-btn")
-            .role("button")
-            .label("Bỏ lọc")
-            .px(8.0)
-            .py(2.0)
-            .radius(999.0)
-            .fill(p.pill)
-            .hover_fill(p.pill_hover)
-            .on_press(|m: &mut UiModel| {
-                m.app.clear_filters();
-                m.sync_search_edit();
-            })
-            .child(
-                text("× Bỏ lọc")
-                    .font(TextStyle::new(11.0, 500.0))
-                    .color(p.muted),
-            )
-    } else if s.app.active_pinboard_name().is_some() {
-        text("Pinboard · ghim cố định")
-            .font(TextStyle::new(11.0, 400.0))
-            .color(p.muted)
+    let has_filter = s.app.has_active_filters();
+    let adv = s.app.advanced_filter_count();
+    let filter_btn_label = if adv > 0 {
+        format!("● Bộ lọc ({adv})")
     } else {
-        el()
+        "Bộ lọc ▾".to_string()
     };
+    let mut right = row().gap(6.0).center_y();
+    if !has_filter && !compact && s.app.active_pinboard_name().is_some() {
+        right = right.child(
+            text("Pinboard · ghim cố định")
+                .font(TextStyle::new(11.0, 400.0))
+                .color(p.muted),
+        );
+    }
+    right = right.child(
+        pill_button_h(
+            "filter-panel-btn",
+            filter_btn_label,
+            adv > 0 || s.app.filter_panel_open,
+            p.accent,
+            p,
+            24.0,
+            11.5,
+        )
+        .on_press(|m: &mut UiModel, tx: &mut Tx| {
+            let fx = m.app.toggle_filter_panel();
+            m.emit_effects(fx, tx);
+        }),
+    );
+    if has_filter {
+        right = right.child(
+            el().key("clear-filters-btn")
+                .role("button")
+                .label("Bỏ lọc")
+                .px(8.0)
+                .py(2.0)
+                .radius(999.0)
+                .fill(p.pill)
+                .hover_fill(p.pill_hover)
+                .on_press(|m: &mut UiModel| {
+                    m.app.clear_filters();
+                    m.sync_search_edit();
+                })
+                .child(
+                    text("× Bỏ lọc")
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(p.muted),
+                ),
+        );
+    }
 
     row()
         .w_full()
@@ -1211,7 +1252,7 @@ fn clip_card(s: &UiModel, idx: usize, clip: &Clip, p: Palette, mode: CardMode, n
 }
 
 fn empty_state(s: &UiModel, p: Palette) -> El {
-    let has_filter = !s.app.search.is_empty() || s.app.type_filter.is_some();
+    let has_filter = s.app.has_active_filters();
     if has_filter {
         return col()
             .key("empty-state")
@@ -1308,7 +1349,7 @@ fn layout_bottom_strip(s: &UiModel, p: Palette, now: i64) -> El {
                 .justify_between()
                 .center_y()
                 .child(
-                    text("←/→ Chọn · Enter Copy · Shift+Enter Plain · Space Quick Look · Ctrl+P Pin · Ctrl+S Stack · Tab Đổi tab")
+                    text("←/→ Chọn · Enter Copy · Shift+Enter Plain · Space Quick Look · Ctrl+L Lọc · Ctrl+P Pin · Ctrl+S Stack · Tab Đổi tab")
                         .font(TextStyle::new(11.0, 400.0))
                         .color(p.muted),
                 )
@@ -2733,6 +2774,311 @@ fn pin_picker_modal(s: &UiModel, p: Palette) -> El {
         .child(sheet)
 }
 
+fn filter_panel_modal(s: &UiModel, p: Palette) -> El {
+    let type_options: [(&str, &str, Option<ClipKind>); 7] = [
+        ("fm-type-all", "All", None),
+        ("fm-type-text", "Text", Some(ClipKind::Text)),
+        ("fm-type-code", "Code", Some(ClipKind::Code)),
+        ("fm-type-link", "Link", Some(ClipKind::Link)),
+        ("fm-type-color", "Color", Some(ClipKind::Color)),
+        ("fm-type-image", "Image", Some(ClipKind::Image)),
+        ("fm-type-file", "File", Some(ClipKind::File)),
+    ];
+    let type_row = row().gap(6.0).center_y().children(type_options.into_iter().map(
+        |(key, label, kind)| {
+            let active = s.app.type_filter == kind;
+            let accent = kind.map_or(p.accent, kind_color);
+            pill_button(key, label, active, accent, p)
+                .on_press(move |m: &mut UiModel| m.app.set_type_filter(kind))
+        },
+    ));
+
+    let secret_amber = hex_or("#f59e0b", p.accent);
+    let secret_row = row().gap(6.0).center_y().children(
+        [
+            ("filter-secret-all", SecretFilter::All, p.accent),
+            ("filter-secret-only", SecretFilter::OnlySecret, secret_amber),
+            ("filter-secret-hide", SecretFilter::HideSecret, p.success),
+        ]
+        .into_iter()
+        .map(|(key, mode, accent)| {
+            pill_button(key, mode.label(), s.app.secret_filter == mode, accent, p)
+                .on_press(move |m: &mut UiModel| m.app.set_secret_filter(mode))
+        }),
+    );
+
+    let source_section = if s.app.available_sources.is_empty() {
+        col().gap(6.0).child(
+            text("Chưa có metadata nguồn ứng dụng.")
+                .font(TextStyle::new(11.5, 400.0))
+                .color(p.muted),
+        )
+    } else {
+        let mut pills = Vec::with_capacity(s.app.available_sources.len() + 1);
+        pills.push(
+            pill_button(
+                "filter-source-all",
+                "Tất cả",
+                s.app.source_filter.is_none(),
+                p.accent,
+                p,
+            )
+            .on_press(|m: &mut UiModel| m.app.set_source_filter(None)),
+        );
+        for (i, src) in s.app.available_sources.iter().enumerate() {
+            let src_owned = src.clone();
+            let active = s
+                .app
+                .source_filter
+                .as_deref()
+                .is_some_and(|cur| cur.eq_ignore_ascii_case(&src_owned));
+            pills.push(
+                pill_button(
+                    format!("filter-source-{i}"),
+                    truncate_chars(src, 18),
+                    active,
+                    p.accent,
+                    p,
+                )
+                .on_press(move |m: &mut UiModel| {
+                    let next = if m
+                        .app
+                        .source_filter
+                        .as_deref()
+                        .is_some_and(|cur| cur.eq_ignore_ascii_case(&src_owned))
+                    {
+                        None
+                    } else {
+                        Some(src_owned.clone())
+                    };
+                    m.app.set_source_filter(next);
+                }),
+            );
+        }
+        let mut rows_col = col().gap(6.0);
+        let mut iter = pills.into_iter();
+        loop {
+            let chunk: Vec<El> = iter.by_ref().take(5).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            rows_col = rows_col.child(row().gap(6.0).center_y().children(chunk));
+        }
+        rows_col
+    };
+
+    let mut tag_section = col().gap(6.0).child(
+        row()
+            .gap(6.0)
+            .center_y()
+            .child(
+                pill_button(
+                    "filter-pinned-only",
+                    "Chỉ mục đã ghim",
+                    s.app.pinned_only,
+                    p.accent,
+                    p,
+                )
+                .on_press(|m: &mut UiModel| m.app.toggle_pinned_only()),
+            )
+            .child(
+                pill_button(
+                    "filter-tag-all",
+                    "Tất cả nhãn",
+                    s.app.tag_filter.is_none(),
+                    p.accent,
+                    p,
+                )
+                .on_press(|m: &mut UiModel| m.app.set_tag_filter(None)),
+            ),
+    );
+    if !s.app.pinboards.is_empty() {
+        let mut pb_iter = s.app.pinboards.iter();
+        loop {
+            let chunk: Vec<El> = pb_iter
+                .by_ref()
+                .take(4)
+                .map(|pb| {
+                    let pb_id = pb.id;
+                    let accent = hex_or(&pb.color, p.accent);
+                    let active = s.app.tag_filter == Some(pb_id);
+                    dot_pill_button(
+                        format!("filter-tag-{pb_id}"),
+                        pb.name.clone(),
+                        accent,
+                        active,
+                        accent,
+                        None,
+                        None,
+                        p,
+                    )
+                    .on_press(move |m: &mut UiModel| {
+                        let next = if m.app.tag_filter == Some(pb_id) {
+                            None
+                        } else {
+                            Some(pb_id)
+                        };
+                        m.app.set_tag_filter(next);
+                    })
+                })
+                .collect();
+            if chunk.is_empty() {
+                break;
+            }
+            tag_section = tag_section.child(row().gap(6.0).center_y().children(chunk));
+        }
+    }
+
+    let time_row = row().gap(6.0).center_y().children(
+        [
+            ("filter-time-all", TimeFilter::All),
+            ("filter-time-today", TimeFilter::Today),
+            ("filter-time-week", TimeFilter::Week),
+        ]
+        .into_iter()
+        .map(|(key, tf)| {
+            pill_button(key, tf.label(), s.app.time_filter == tf, p.accent, p)
+                .on_press(move |m: &mut UiModel| m.app.set_time_filter(tf))
+        }),
+    );
+
+    let body = col()
+        .w_full()
+        .grow(1.0)
+        .scroll(ScrollSpec::default())
+        .gap(12.0)
+        .child(
+            col()
+                .gap(6.0)
+                .child(
+                    text("Loại nội dung")
+                        .font(TextStyle::new(12.0, 600.0))
+                        .color(p.muted),
+                )
+                .child(type_row),
+        )
+        .child(
+            col()
+                .gap(6.0)
+                .child(
+                    text("Dữ liệu nhạy cảm (Secret / Token / Mật khẩu)")
+                        .font(TextStyle::new(12.0, 600.0))
+                        .color(p.muted),
+                )
+                .child(secret_row),
+        )
+        .child(
+            col()
+                .gap(6.0)
+                .child(
+                    text("Nguồn ứng dụng")
+                        .font(TextStyle::new(12.0, 600.0))
+                        .color(p.muted),
+                )
+                .child(source_section),
+        )
+        .child(
+            col()
+                .gap(6.0)
+                .child(
+                    text("Nhãn / Pinboard & Trạng thái ghim")
+                        .font(TextStyle::new(12.0, 600.0))
+                        .color(p.muted),
+                )
+                .child(tag_section),
+        )
+        .child(
+            col()
+                .gap(6.0)
+                .child(
+                    text("Thời gian copy")
+                        .font(TextStyle::new(12.0, 600.0))
+                        .color(p.muted),
+                )
+                .child(time_row),
+        );
+
+    let mut header_actions = row().gap(6.0).center_y();
+    if s.app.has_active_filters() {
+        header_actions = header_actions.child(
+            action_btn("filter-modal-clear", "Xóa bộ lọc", p, false).on_press(
+                |m: &mut UiModel| {
+                    m.app.clear_filters();
+                    m.sync_search_edit();
+                },
+            ),
+        );
+    }
+    header_actions = header_actions.child(
+        action_btn("filter-modal-close", "Đóng", p, false).on_press(
+            |m: &mut UiModel, tx: &mut Tx| {
+                let fx = m.app.close_filter_panel();
+                m.emit_effects(fx, tx);
+            },
+        ),
+    );
+
+    let sheet = col()
+        .key("filter-modal")
+        .w(580.0)
+        .h_full()
+        .max_h(480.0)
+        .padding(16.0)
+        .gap(12.0)
+        .radius(16.0)
+        .clip_rounded(16.0)
+        .fill(p.surface)
+        .border(1.0, p.border_strong)
+        .motion(motion::SNAPPY)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(
+                    text("Bộ lọc nâng cao")
+                        .font(TextStyle::new(15.0, 600.0))
+                        .color(p.text),
+                )
+                .child(header_actions),
+        )
+        .child(body)
+        .child(
+            row()
+                .w_full()
+                .pt(8.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
+                .justify_between()
+                .center_y()
+                .child(
+                    text(format!(
+                        "Đang khớp {} mục · Ctrl+L mở nhanh · Esc đóng",
+                        s.app.clips.len()
+                    ))
+                    .font(TextStyle::new(11.0, 400.0))
+                    .color(p.muted),
+                )
+                .child(
+                    action_btn_primary("filter-modal-done", "Áp dụng", p, false, true).on_press(
+                        |m: &mut UiModel, tx: &mut Tx| {
+                            let fx = m.app.close_filter_panel();
+                            m.emit_effects(fx, tx);
+                        },
+                    ),
+                ),
+        );
+
+    el().key("filter-backdrop")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .hit()
+        .py(12.0)
+        .px(16.0)
+        .radius(modal_radius(s.app.settings.layout))
+        .fill(rgba(0.0, 0.0, 0.0, if p.dark { 0.72 } else { 0.42 }))
+        .center()
+        .child(sheet)
+}
+
 pub fn view(s: &UiModel, cx: &mut Cx<UiModel>) -> El {
     let p = palette(s, cx.system_dark());
     let now = now_ms();
@@ -2772,6 +3118,8 @@ pub fn view(s: &UiModel, cx: &mut Cx<UiModel>) -> El {
         root = root.child(pin_picker_modal(s, p));
     } else if s.app.settings_open {
         root = root.child(settings_modal(s, p));
+    } else if s.app.filter_panel_open {
+        root = root.child(filter_panel_modal(s, p));
     }
 
     if let Some((msg, expires)) = s.app.toast.as_ref()
@@ -2810,6 +3158,7 @@ pub fn handle_key_event(s: &mut UiModel, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Tab => Some(ActionKey::Tab),
         Key::Delete => Some(ActionKey::Delete),
         Key::Command(' ') => Some(ActionKey::CtrlSpace),
+        Key::Command('l') => Some(ActionKey::ToggleFilterPanel),
         Key::Command('p') => Some(ActionKey::CtrlP),
         Key::Command('m') => Some(ActionKey::ToggleMultiSelect),
         Key::Command('s') if ev.mods.shift => Some(ActionKey::CtrlShiftS),
@@ -2817,10 +3166,8 @@ pub fn handle_key_event(s: &mut UiModel, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Command('k') | Key::Command(',') => Some(ActionKey::OpenSettings),
         Key::Command('f') => Some(ActionKey::FocusSearch),
         Key::Text(t) if t == " " && ev.mods.cmd => Some(ActionKey::CtrlSpace),
-        Key::Text(t) if t == " " && !s.app.settings_open && !s.app.pin_picker_open => {
-            Some(ActionKey::Space)
-        }
-        Key::Text(t) if t == "/" && !s.app.search_focused && !s.app.settings_open => {
+        Key::Text(t) if t == " " && !s.app.has_open_modal() => Some(ActionKey::Space),
+        Key::Text(t) if t == "/" && !s.app.search_focused && !s.app.has_open_modal() => {
             Some(ActionKey::FocusSearch)
         }
         Key::Text(t)
@@ -3040,6 +3387,13 @@ fn scene_multi_select(s: &mut UiModel) {
     s.app.toggle_multi_select_at(1, now_ms());
 }
 
+fn scene_filter_panel(s: &mut UiModel) {
+    seed_demo_data(s);
+    s.app.set_layout(LayoutKind::BottomStrip);
+    s.app.set_theme(ThemeMode::Dark);
+    s.app.filter_panel_open = true;
+}
+
 pub fn build_demo_scenes() -> &'static [(&'static str, fn(&mut UiModel))] {
     &[
         ("layout-a-dark", scene_layout_a_dark),
@@ -3056,5 +3410,6 @@ pub fn build_demo_scenes() -> &'static [(&'static str, fn(&mut UiModel))] {
         ("empty", scene_empty),
         ("pinboard-empty", scene_pinboard_empty),
         ("multi-select", scene_multi_select),
+        ("filter-panel", scene_filter_panel),
     ]
 }

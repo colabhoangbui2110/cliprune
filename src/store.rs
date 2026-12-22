@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::classify::ClipKind;
+use crate::classify::{ClipKind, is_sensitive_text, source_display_name};
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -250,11 +250,75 @@ pub enum QueryTab {
     Stack,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SecretFilter {
+    #[default]
+    All,
+    OnlySecret,
+    HideSecret,
+}
+
+impl SecretFilter {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::All => "Tất cả",
+            Self::OnlySecret => "🔒 Chỉ secret",
+            Self::HideSecret => "Ẩn secret",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TimeFilter {
+    #[default]
+    All,
+    Today,
+    Week,
+}
+
+impl TimeFilter {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::All => "Mọi lúc",
+            Self::Today => "24 giờ",
+            Self::Week => "7 ngày",
+        }
+    }
+
+    pub fn duration_ms(&self) -> Option<i64> {
+        match self {
+            Self::All => None,
+            Self::Today => Some(86_400_000),
+            Self::Week => Some(7 * 86_400_000),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ClipQuery {
     pub tab: QueryTab,
     pub kind: Option<ClipKind>,
+    pub source_app: Option<String>,
+    pub pinboard_id: Option<i64>,
+    pub pinned_only: bool,
+    pub secret: SecretFilter,
+    pub since_ms: Option<i64>,
     pub search: String,
+}
+
+impl Default for ClipQuery {
+    fn default() -> Self {
+        Self {
+            tab: QueryTab::History,
+            kind: None,
+            source_app: None,
+            pinboard_id: None,
+            pinned_only: false,
+            secret: SecretFilter::All,
+            since_ms: None,
+            search: String::new(),
+        }
+    }
 }
 
 pub struct Store {
@@ -617,6 +681,43 @@ impl Store {
             clips.retain(|c| c.kind == kind);
         }
 
+        if let Some(src) = query
+            .source_app
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            clips.retain(|c| {
+                source_display_name(c.source_app.as_deref(), c.source_app_id.as_deref())
+                    .is_some_and(|disp| disp.eq_ignore_ascii_case(src))
+                    || c.source_app_id
+                        .as_deref()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(src))
+            });
+        }
+
+        if let Some(pid) = query.pinboard_id {
+            clips.retain(|c| c.pinboard_ids.contains(&pid));
+        }
+
+        if query.pinned_only {
+            clips.retain(|c| !c.pinboard_ids.is_empty());
+        }
+
+        match query.secret {
+            SecretFilter::All => {}
+            SecretFilter::OnlySecret => {
+                clips.retain(|c| c.text_content.as_deref().is_some_and(is_sensitive_text));
+            }
+            SecretFilter::HideSecret => {
+                clips.retain(|c| !c.text_content.as_deref().is_some_and(is_sensitive_text));
+            }
+        }
+
+        if let Some(cutoff) = query.since_ms {
+            clips.retain(|c| c.copied_at >= cutoff);
+        }
+
         let needle = query.search.trim().to_lowercase();
         if !needle.is_empty() {
             clips.retain(|c| {
@@ -633,6 +734,37 @@ impl Store {
             });
         }
         Ok(clips)
+    }
+
+    pub fn list_source_apps(&self) -> Result<Vec<String>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT source_app, source_app_id, MAX(copied_at) AS latest
+             FROM clips
+             WHERE source_app IS NOT NULL OR source_app_id IS NOT NULL
+             GROUP BY source_app, source_app_id
+             ORDER BY latest DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?,
+                r.get::<_, Option<String>>(1)?,
+            ))
+        })?;
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for row in rows {
+            let (app, app_id) = row?;
+            if let Some(disp) = source_display_name(app.as_deref(), app_id.as_deref()) {
+                let key = disp.to_lowercase();
+                if seen.insert(key) {
+                    out.push(disp);
+                    if out.len() >= 16 {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub fn get_clip(&self, clip_id: i64) -> Result<Option<Clip>, StoreError> {

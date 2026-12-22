@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use cliprune::classify::{ClipKind, sha256_hex};
 use cliprune::store::{
-    AutoPasteMode, ClipQuery, DockEdge, LayoutKind, NewClip, QueryTab, Settings, Store, ThemeMode,
+    AutoPasteMode, ClipQuery, DockEdge, LayoutKind, NewClip, QueryTab, SecretFilter, Settings,
+    Store, ThemeMode,
 };
 
 struct TempDir(PathBuf);
@@ -136,8 +137,7 @@ fn dedup_and_retention_protect_pinned_and_stacked_items_and_images() {
     let all = store
         .list_clips(&ClipQuery {
             tab: QueryTab::History,
-            kind: None,
-            search: String::new(),
+            ..Default::default()
         })
         .unwrap();
     let hashes: Vec<&str> = all.iter().map(|c| c.hash.as_str()).collect();
@@ -160,8 +160,8 @@ fn search_matches_vietnamese_and_source_app() {
     let by_vn = store
         .list_clips(&ClipQuery {
             tab: QueryTab::History,
-            kind: None,
             search: "đà nẵng".into(),
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(by_vn.len(), 1);
@@ -170,8 +170,8 @@ fn search_matches_vietnamese_and_source_app() {
     let by_app = store
         .list_clips(&ClipQuery {
             tab: QueryTab::History,
-            kind: None,
             search: "firefox".into(),
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(by_app.len(), 1);
@@ -265,4 +265,119 @@ fn settings_round_trip() {
     let fetched = reopened.get_clip(saved.id).unwrap().unwrap();
     assert_eq!(fetched.text_content.as_deref(), Some("lookup-me"));
     assert_eq!(fetched.pinboard_ids, vec![board]);
+}
+
+#[test]
+fn filters_by_source_secret_pinboard_pinned_and_time_and_lists_sources() {
+    let tmp = TempDir::new("advanced-filters");
+    let store = Store::open(&tmp.0).unwrap();
+    let code_board = store.list_pinboards().unwrap()[0].id;
+
+    let (secret_clip, _) = store
+        .insert_or_bump_clip(text_clip(
+            "OPENAI_API_KEY=sk-proj-demo1234567890abcdef",
+            1_000,
+            Some("Terminal"),
+        ))
+        .unwrap();
+    let (normal_clip, _) = store
+        .insert_or_bump_clip(text_clip("hello cliprune", 5_000, Some("VS Code")))
+        .unwrap();
+    store
+        .insert_or_bump_clip(NewClip {
+            hash: sha256_hex(b"vs-code-lowercase"),
+            kind: ClipKind::Text,
+            text_content: Some("lowercase source".into()),
+            html_content: None,
+            image_bytes: None,
+            image_width: None,
+            image_height: None,
+            source_app: Some("vs code".into()),
+            source_app_id: None,
+            preview_meta: String::new(),
+            copied_at: 7_000,
+        })
+        .unwrap();
+    store
+        .insert_or_bump_clip(NewClip {
+            hash: sha256_hex(b"desktop-id-only"),
+            kind: ClipKind::Text,
+            text_content: Some("from desktop id".into()),
+            html_content: None,
+            image_bytes: None,
+            image_width: None,
+            image_height: None,
+            source_app: None,
+            source_app_id: Some("code.desktop".into()),
+            preview_meta: String::new(),
+            copied_at: 9_000,
+        })
+        .unwrap();
+    store
+        .set_clip_pinboard(normal_clip.id, code_board, true, 5_001)
+        .unwrap();
+
+    let only_secret = store
+        .list_clips(&ClipQuery {
+            secret: SecretFilter::OnlySecret,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(only_secret.len(), 1);
+    assert_eq!(only_secret[0].id, secret_clip.id);
+
+    let hide_secret = store
+        .list_clips(&ClipQuery {
+            secret: SecretFilter::HideSecret,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(hide_secret.len(), 3);
+    assert!(hide_secret.iter().all(|c| c.id != secret_clip.id));
+
+    let by_source = store
+        .list_clips(&ClipQuery {
+            source_app: Some("VS Code".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(by_source.len(), 2);
+
+    let by_source_id = store
+        .list_clips(&ClipQuery {
+            source_app: Some("code.desktop".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(by_source_id.len(), 1);
+
+    let by_pinboard = store
+        .list_clips(&ClipQuery {
+            pinboard_id: Some(code_board),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(by_pinboard.len(), 1);
+    assert_eq!(by_pinboard[0].id, normal_clip.id);
+
+    let pinned_only = store
+        .list_clips(&ClipQuery {
+            pinned_only: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(pinned_only.len(), 1);
+    assert_eq!(pinned_only[0].id, normal_clip.id);
+
+    let recent = store
+        .list_clips(&ClipQuery {
+            since_ms: Some(5_000),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(recent.len(), 3);
+
+    // Deduplicated case-insensitively and ordered by MAX(copied_at) DESC.
+    let sources = store.list_source_apps().unwrap();
+    assert_eq!(sources, vec!["code", "vs code", "Terminal"]);
 }

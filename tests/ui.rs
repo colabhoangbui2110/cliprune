@@ -370,3 +370,103 @@ fn multi_select_bar_and_autostart_and_automask_toggles_work() {
     rt.frame(1.0 / 60.0);
     assert!(!rt.state.app.settings.auto_mask);
 }
+
+#[test]
+fn filter_quick_secret_and_filter_modal_controls_work() {
+    use cliprune::state::UiEffect;
+    use std::sync::{Arc, Mutex};
+
+    let (_tmp, mut model) = make_model("filter-modal-ui");
+    model
+        .app
+        .on_ingest(
+            NewClip {
+                hash: sha256_hex(b"OPENAI_API_KEY=sk-proj-test1234567890abcdef"),
+                kind: ClipKind::Text,
+                text_content: Some("OPENAI_API_KEY=sk-proj-test1234567890abcdef".into()),
+                html_content: None,
+                image_bytes: None,
+                image_width: None,
+                image_height: None,
+                source_app: Some("Terminal".into()),
+                source_app_id: None,
+                preview_meta: "43 ký tự".into(),
+                copied_at: 30,
+            },
+            30,
+        )
+        .unwrap();
+    let vscode_id = model
+        .app
+        .clips
+        .iter()
+        .find(|c| c.source_app.as_deref() == Some("VS Code"))
+        .unwrap()
+        .id;
+    let board_id = model.app.pinboards[0].id;
+    model.app.toggle_pin(vscode_id, board_id, 31).unwrap();
+
+    let captured: Arc<Mutex<Vec<UiEffect>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_cb = Arc::clone(&captured);
+    model.effect_sink = Some(Arc::new(move |fx| {
+        cap_cb.lock().unwrap().push(fx);
+    }));
+
+    let env = Env { system_dark: true, scale: 1.0 };
+    let mut rt = Runtime::new(model, view, (1280.0, 560.0), env);
+    rt.frame(0.0);
+    assert_eq!(rt.state.app.clips.len(), 3);
+
+    // Quick 1-click Secret filter chip toggles OnlySecret <-> All.
+    rt.click("filter-secret-quick");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.app.clips.len(), 1);
+    assert_eq!(rt.state.app.clips[0].source_app.as_deref(), Some("Terminal"));
+    rt.click("filter-secret-quick");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.app.clips.len(), 3);
+
+    // Open filter modal and verify placement effect.
+    rt.click("filter-panel-btn");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("filter-modal").is_some());
+    assert!(matches!(
+        captured.lock().unwrap().last(),
+        Some(UiEffect::SyncPlacement {
+            modal_open: true,
+            ..
+        })
+    ));
+
+    // Hide secret leaves 2 clips.
+    rt.click("filter-secret-hide");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.app.clips.len(), 2);
+
+    // Filter by most recent source (Terminal) combined with HideSecret leaves 0 clips,
+    // then clearing restores all 3.
+    rt.click("filter-source-0");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.app.clips.is_empty());
+    rt.click("filter-modal-clear");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.app.clips.len(), 3);
+
+    // Pinned-only leaves the 1 pinned VS Code clip.
+    rt.click("filter-pinned-only");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.app.clips.len(), 1);
+    assert_eq!(rt.state.app.clips[0].id, vscode_id);
+
+    // Closing modal emits modal_open: false.
+    rt.click("filter-modal-close");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("filter-modal").is_none());
+    assert!(matches!(
+        captured.lock().unwrap().last(),
+        Some(UiEffect::SyncPlacement {
+            modal_open: false,
+            ..
+        })
+    ));
+}
