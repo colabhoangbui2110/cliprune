@@ -190,20 +190,24 @@ export default class ClipRuneBridgeExtension extends Extension {
             let x = wa.x;
             let y = wa.y;
             let w = wa.width;
-            let h = 305;
+            let h = Math.min(368, wa.height);
+            const maxW = Math.max(420, wa.width - 32);
+            const maxH = Math.max(240, wa.height - 32);
 
             if (place.layout === 'spotlight') {
-                w = Math.min(880, wa.width - 40);
-                h = Math.min(520, wa.height - 40);
+                w = Math.min(place.width || 1060, maxW);
+                h = Math.min(place.height || 640, maxH);
                 x = wa.x + Math.round((wa.width - w) / 2);
                 y = wa.y + Math.round((wa.height - h) / 2);
             } else if (place.layout === 'floating_dock') {
-                w = Math.min(940, wa.width - 40);
-                h = (place.quick_look || place.modal_open) ? Math.min(540, wa.height - 40) : 280;
+                const defaultH = (place.quick_look || place.modal_open) ? 660 : 356;
+                w = Math.min(place.width || 1240, maxW);
+                h = Math.min(place.height || defaultH, maxH);
                 x = wa.x + Math.round((wa.width - w) / 2);
-                y = wa.y + wa.height - h - 16;
+                y = wa.y + wa.height - h - 14;
             } else {
-                h = place.modal_open ? Math.min(540, wa.height - 40) : Math.min(305, wa.height);
+                const defaultH = place.modal_open ? 620 : 368;
+                h = Math.min(place.height || defaultH, place.modal_open ? maxH : wa.height);
                 x = wa.x;
                 y = wa.y + wa.height - h;
             }

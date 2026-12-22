@@ -19,7 +19,9 @@ use cliprune::ipc::{
 use cliprune::state::{AppState, BridgeStatus, UiEffect};
 use cliprune::store::{AutoPasteMode, Clip, LayoutKind, QueryTab, Store};
 use cliprune::tray::{start_tray, update_tray};
-use cliprune::ui::{UiModel, build_demo_scenes, handle_key_event, now_ms, view};
+use cliprune::ui::{
+    UiModel, build_demo_scenes, handle_key_event, now_ms, target_size_for_placement, view,
+};
 use rune::{App, AppSpec, ClipboardContent, ImageCache, Tx, Waker, WindowOptions};
 
 fn default_data_dir() -> PathBuf {
@@ -82,11 +84,7 @@ fn setup_ui_cache(s: &mut UiModel, waker: Waker) {
 }
 
 fn initial_size_for_layout(layout: LayoutKind) -> (f32, f32) {
-    match layout {
-        LayoutKind::BottomStrip => (1280.0, 305.0),
-        LayoutKind::Spotlight => (880.0, 520.0),
-        LayoutKind::FloatingDock => (940.0, 280.0),
-    }
+    target_size_for_placement(layout, false, false)
 }
 
 fn run_headless_ui(args: Vec<String>) {
@@ -315,11 +313,18 @@ fn run_daemon(show_on_start: bool) -> i32 {
                     .unwrap_or_else(|e| e.into_inner())
                     .clone()
                 {
+                    let (w, h) = target_size_for_placement(layout, quick_look, modal_open);
+                    let width = match layout {
+                        LayoutKind::BottomStrip => None,
+                        LayoutKind::Spotlight | LayoutKind::FloatingDock => Some(w as u32),
+                    };
                     server.push_to_extension(&ExtPush::Place {
                         layout,
                         quick_look,
                         modal_open,
                         visible,
+                        width,
+                        height: Some(h as u32),
                     });
                 }
             }
@@ -355,6 +360,8 @@ fn run_daemon(show_on_start: bool) -> i32 {
                                 quick_look: false,
                                 modal_open: false,
                                 visible: false,
+                                width: None,
+                                height: None,
                             });
                         }
                         if auto_paste {

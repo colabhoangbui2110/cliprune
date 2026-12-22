@@ -157,6 +157,8 @@ fn extension_hello_receives_place_push_and_tracks_disconnect() {
         quick_look: true,
         modal_open: false,
         visible: true,
+        width: Some(1240),
+        height: Some(660),
     };
     server.push_to_extension(&push);
 

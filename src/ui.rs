@@ -36,18 +36,22 @@ pub struct UiModel {
     pub ydotool_status: String,
 }
 
-fn target_size_for_placement(layout: LayoutKind, quick_look: bool, modal_open: bool) -> (f32, f32) {
+pub fn target_size_for_placement(
+    layout: LayoutKind,
+    quick_look: bool,
+    modal_open: bool,
+) -> (f32, f32) {
     match layout {
-        LayoutKind::Spotlight => (880.0, 520.0),
+        LayoutKind::Spotlight => (1060.0, 640.0),
         LayoutKind::FloatingDock => (
-            940.0,
+            1240.0,
             if quick_look || modal_open {
-                540.0
+                660.0
             } else {
-                280.0
+                356.0
             },
         ),
-        LayoutKind::BottomStrip => (1280.0, if modal_open { 540.0 } else { 305.0 }),
+        LayoutKind::BottomStrip => (1440.0, if modal_open { 620.0 } else { 368.0 }),
     }
 }
 
@@ -254,11 +258,11 @@ fn preview_snippet(raw: &str, max_lines: usize, max_chars: usize) -> String {
 }
 
 fn card_body_preview(s: &UiModel, clip: &Clip, p: Palette, compact: bool) -> El {
-    let body_font = TextStyle::new(if compact { 10.5 } else { 11.5 }, 400.0)
-        .lh(if compact { 14.5 } else { 16.5 });
-    let mono_font = TextStyle::new(if compact { 9.5 } else { 10.5 }, 400.0)
+    let body_font = TextStyle::new(if compact { 12.0 } else { 13.0 }, 400.0)
+        .lh(if compact { 16.5 } else { 18.5 });
+    let mono_font = TextStyle::new(if compact { 11.0 } else { 11.5 }, 400.0)
         .mono()
-        .lh(if compact { 13.5 } else { 15.5 });
+        .lh(if compact { 15.5 } else { 16.5 });
 
     match clip.kind {
         ClipKind::Color => {
@@ -279,7 +283,7 @@ fn card_body_preview(s: &UiModel, clip: &Clip, p: Palette, compact: bool) -> El 
                 .gap(6.0)
                 .child(
                     el().w_full()
-                        .h(if compact { 44.0 } else { 62.0 })
+                        .h(if compact { 52.0 } else { 72.0 })
                         .radius(radius::SM)
                         .fill(swatch)
                         .border(1.0, p.border_strong),
@@ -290,7 +294,7 @@ fn card_body_preview(s: &UiModel, clip: &Clip, p: Palette, compact: bool) -> El 
             let img_opt = clip.image_path.as_deref().and_then(|rel| s.load_image(rel));
             let mut box_el = el()
                 .w_full()
-                .h(if compact { 62.0 } else { 88.0 })
+                .grow(1.0)
                 .radius(radius::SM)
                 .clip_rounded(radius::SM)
                 .fill(p.card_alt)
@@ -301,7 +305,7 @@ fn card_body_preview(s: &UiModel, clip: &Clip, p: Palette, compact: bool) -> El 
             } else {
                 box_el = box_el.child(
                     text(format_bytes(clip.byte_size))
-                        .font(TextStyle::new(11.0, 600.0))
+                        .font(TextStyle::new(12.0, 600.0))
                         .color(p.muted),
                 );
             }
@@ -311,7 +315,7 @@ fn card_body_preview(s: &UiModel, clip: &Clip, p: Palette, compact: bool) -> El 
             let names = parse_file_uris(clip.text_content.as_deref().unwrap_or(""));
             let lines: Vec<El> = names
                 .iter()
-                .take(if compact { 2 } else { 3 })
+                .take(if compact { 3 } else { 4 })
                 .map(|n| {
                     text(format!("📄 {}", truncate_chars(n, 24)))
                         .font(body_font)
@@ -328,11 +332,11 @@ fn card_body_preview(s: &UiModel, clip: &Clip, p: Palette, compact: bool) -> El 
                 .gap(4.0)
                 .child(
                     text(truncate_chars(&clip.preview_meta, 26))
-                        .font(TextStyle::new(12.0, 600.0))
+                        .font(TextStyle::new(13.0, 600.0))
                         .color(kind_color(ClipKind::Link)),
                 )
                 .child(
-                    text(preview_snippet(url, 3, if compact { 58 } else { 96 }))
+                    text(preview_snippet(url, 3, if compact { 64 } else { 104 }))
                         .font(body_font)
                         .wrap()
                         .color(p.muted),
@@ -342,8 +346,8 @@ fn card_body_preview(s: &UiModel, clip: &Clip, p: Palette, compact: bool) -> El 
             let raw = clip.text_content.as_deref().unwrap_or("");
             let snippet = preview_snippet(
                 raw,
-                if compact { 4 } else { 6 },
-                if compact { 82 } else { 145 },
+                if compact { 4 } else { 7 },
+                if compact { 92 } else { 170 },
             );
             text(snippet)
                 .font(mono_font)
@@ -355,8 +359,8 @@ fn card_body_preview(s: &UiModel, clip: &Clip, p: Palette, compact: bool) -> El 
             let raw = clip.text_content.as_deref().unwrap_or("");
             let snippet = preview_snippet(
                 raw,
-                if compact { 4 } else { 6 },
-                if compact { 76 } else { 130 },
+                if compact { 4 } else { 7 },
+                if compact { 86 } else { 155 },
             );
             text(snippet)
                 .font(body_font)
@@ -421,9 +425,9 @@ fn dot_pill_button(
         .key(key.into())
         .role("button")
         .label(label_str.clone())
-        .h(26.0)
-        .px(9.0)
-        .gap(5.0)
+        .h(30.0)
+        .px(11.0)
+        .gap(6.0)
         .center_y()
         .radius(999.0)
         .fill(if active {
@@ -442,13 +446,13 @@ fn dot_pill_button(
         )
         .motion(motion::SNAPPY)
         .child(
-            el().size(6.0, 6.0)
-                .radius(3.0)
+            el().size(7.0, 7.0)
+                .radius(3.5)
                 .fill(if active { Color::WHITE } else { dot_color }),
         )
         .child(
             text(label_str)
-                .font(TextStyle::new(11.0, if active { 600.0 } else { 500.0 }))
+                .font(TextStyle::new(12.0, if active { 600.0 } else { 500.0 }))
                 .color(if active { Color::WHITE } else { p.text }),
         )
 }
@@ -468,8 +472,8 @@ fn action_btn_primary(
         .key(key.into())
         .role("button")
         .label(label)
-        .h(26.0)
-        .px(10.0)
+        .h(30.0)
+        .px(12.0)
         .center()
         .radius(radius::SM)
         .fill(if primary {
@@ -498,7 +502,7 @@ fn action_btn_primary(
         )
         .child(
             text(label)
-                .font(TextStyle::new(11.0, if primary { 600.0 } else { 500.0 }))
+                .font(TextStyle::new(12.0, if primary { 600.0 } else { 500.0 }))
                 .color(if primary {
                     Color::WHITE
                 } else if danger {
@@ -513,7 +517,7 @@ fn card_mini_btn(key: impl Into<String>, label: &'static str, p: Palette, danger
     el().key(key.into())
         .role("button")
         .label(label)
-        .px(5.0)
+        .px(6.0)
         .py(2.0)
         .radius(4.0)
         .fill(if danger {
@@ -528,23 +532,23 @@ fn card_mini_btn(key: impl Into<String>, label: &'static str, p: Palette, danger
         })
         .child(
             text(label)
-                .font(TextStyle::new(9.5, 600.0))
+                .font(TextStyle::new(10.5, 600.0))
                 .color(if danger { p.danger } else { p.muted }),
         )
 }
 
 fn search_bar(s: &UiModel, p: Palette, width: Option<f32>, compact: bool) -> El {
     let mut box_el = row()
-        .h(if compact { 28.0 } else { 30.0 })
-        .px(10.0)
-        .gap(6.0)
+        .h(if compact { 32.0 } else { 34.0 })
+        .px(11.0)
+        .gap(7.0)
         .center_y()
         .radius(radius::MD)
         .fill(p.card_alt)
         .border(1.0, p.border_strong)
-        .child(text("⌕").font(TextStyle::new(12.0, 600.0)).color(p.muted))
+        .child(text("⌕").font(TextStyle::new(13.5, 600.0)).color(p.muted))
         .child(
-            text_input(&s.search_edit, TextStyle::new(12.0, 400.0))
+            text_input(&s.search_edit, TextStyle::new(13.0, 400.0))
                 .key("search-input")
                 .label("Search clipboard history")
                 .placeholder("Tìm lịch sử, app nguồn...", p.muted)
@@ -590,12 +594,12 @@ fn top_toolbar(s: &UiModel, p: Palette, compact: bool) -> El {
                 s.app.tab == QueryTab::History,
                 p.accent,
                 p,
-                26.0,
-                11.0,
+                30.0,
+                12.0,
             )
             .on_press(|m: &mut UiModel| m.app.set_tab(QueryTab::History)),
         )
-        .child(el().w(1.0).h(16.0).mx(2.0).fill(p.border_strong));
+        .child(el().w(1.0).h(18.0).mx(2.0).fill(p.border_strong));
 
     for pb in &s.app.pinboards {
         let id = pb.id;
@@ -626,7 +630,7 @@ fn top_toolbar(s: &UiModel, p: Palette, compact: bool) -> El {
             .key("pinboard-add-btn")
             .role("button")
             .label("Tạo hoặc quản lý Pinboard")
-            .size(24.0, 24.0)
+            .size(28.0, 28.0)
             .center()
             .radius(999.0)
             .fill(p.pill)
@@ -636,7 +640,7 @@ fn top_toolbar(s: &UiModel, p: Palette, compact: bool) -> El {
                 let fx = m.app.open_pin_picker();
                 m.emit_effects(fx, tx);
             })
-            .child(text("+").font(TextStyle::new(13.0, 600.0)).color(p.muted)),
+            .child(text("+").font(TextStyle::new(15.0, 600.0)).color(p.muted)),
     );
 
     let stack_label = if s.app.stack_recording {
@@ -651,7 +655,7 @@ fn top_toolbar(s: &UiModel, p: Palette, compact: bool) -> El {
     };
 
     let pause_btn = if s.app.settings.paused {
-        pill_button_h("pause-btn", "⏸ Tạm dừng", true, p.danger, p, 26.0, 11.0)
+        pill_button_h("pause-btn", "⏸ Tạm dừng", true, p.danger, p, 30.0, 12.0)
     } else {
         dot_pill_button(
             "pause-btn",
@@ -670,7 +674,7 @@ fn top_toolbar(s: &UiModel, p: Palette, compact: bool) -> El {
     });
 
     let right_controls = row()
-        .gap(5.0)
+        .gap(6.0)
         .center_y()
         .child(
             pill_button_h(
@@ -679,8 +683,8 @@ fn top_toolbar(s: &UiModel, p: Palette, compact: bool) -> El {
                 s.app.tab == QueryTab::Stack,
                 stack_accent,
                 p,
-                26.0,
-                11.0,
+                30.0,
+                12.0,
             )
             .on_press(|m: &mut UiModel| m.app.set_tab(QueryTab::Stack)),
         )
@@ -690,7 +694,7 @@ fn top_toolbar(s: &UiModel, p: Palette, compact: bool) -> El {
                 .key("settings-btn")
                 .role("button")
                 .label("Settings")
-                .size(26.0, 26.0)
+                .size(30.0, 30.0)
                 .center()
                 .radius(999.0)
                 .fill(if s.app.settings_open {
@@ -710,7 +714,7 @@ fn top_toolbar(s: &UiModel, p: Palette, compact: bool) -> El {
                 })
                 .child(
                     text("⚙")
-                        .font(TextStyle::new(13.0, 500.0))
+                        .font(TextStyle::new(15.0, 500.0))
                         .color(if s.app.settings_open {
                             Color::WHITE
                         } else {
@@ -726,7 +730,7 @@ fn top_toolbar(s: &UiModel, p: Palette, compact: bool) -> El {
         .child(search_bar(
             s,
             p,
-            Some(if compact { 185.0 } else { 235.0 }),
+            Some(if compact { 215.0 } else { 260.0 }),
             compact,
         ))
         .child(tabs)
@@ -744,14 +748,14 @@ fn filter_chips(s: &UiModel, p: Palette) -> El {
         ("filter-file", "File", Some(ClipKind::File)),
     ];
     let mut r = row()
-        .gap(4.0)
+        .gap(5.0)
         .center_y()
-        .child(text("Lọc:").font(TextStyle::new(10.5, 600.0)).color(p.muted));
+        .child(text("Lọc:").font(TextStyle::new(11.5, 600.0)).color(p.muted));
     for (key, label, kind) in options {
         let active = s.app.type_filter == kind;
         let accent = kind.map_or(p.accent, kind_color);
         r = r.child(
-            pill_button_h(key, label, active, accent, p, 22.0, 10.5)
+            pill_button_h(key, label, active, accent, p, 24.0, 11.5)
                 .on_press(move |m: &mut UiModel| m.app.set_type_filter(kind)),
         );
     }
@@ -775,8 +779,8 @@ fn context_subbar(s: &UiModel, p: Palette, compact: bool) -> El {
                     s.app.stack_recording,
                     p.danger,
                     p,
-                    22.0,
-                    10.5,
+                    24.0,
+                    11.5,
                 )
                 .on_press(|m: &mut UiModel| m.app.toggle_stack_recording(now_ms())),
             );
@@ -787,8 +791,8 @@ fn context_subbar(s: &UiModel, p: Palette, compact: bool) -> El {
                         .key("stack-paste-next")
                         .role("button")
                         .label("Dán mục đầu tiên trong Stack")
-                        .h(22.0)
-                        .px(9.0)
+                        .h(24.0)
+                        .px(10.0)
                         .center()
                         .radius(999.0)
                         .fill(p.accent)
@@ -799,7 +803,7 @@ fn context_subbar(s: &UiModel, p: Palette, compact: bool) -> El {
                         })
                         .child(
                             text("Dán #1 ↵")
-                                .font(TextStyle::new(10.5, 600.0))
+                                .font(TextStyle::new(11.5, 600.0))
                                 .color(Color::WHITE),
                         ),
                 )
@@ -808,8 +812,8 @@ fn context_subbar(s: &UiModel, p: Palette, compact: bool) -> El {
                         .key("stack-clear-btn")
                         .role("button")
                         .label("Xóa toàn bộ Stack")
-                        .h(22.0)
-                        .px(8.0)
+                        .h(24.0)
+                        .px(10.0)
                         .center()
                         .radius(999.0)
                         .fill(rgba(0.94, 0.27, 0.27, 0.14))
@@ -818,7 +822,7 @@ fn context_subbar(s: &UiModel, p: Palette, compact: bool) -> El {
                         .on_press(|m: &mut UiModel| m.app.clear_stack(now_ms()))
                         .child(
                             text("Xóa Stack")
-                                .font(TextStyle::new(10.5, 500.0))
+                                .font(TextStyle::new(11.5, 500.0))
                                 .color(p.danger),
                         ),
                 );
@@ -830,11 +834,11 @@ fn context_subbar(s: &UiModel, p: Palette, compact: bool) -> El {
         };
         return row()
             .w_full()
-            .h(22.0)
+            .h(26.0)
             .justify_between()
             .center_y()
             .child(left)
-            .child(text(hint).font(TextStyle::new(10.0, 400.0)).color(p.muted));
+            .child(text(hint).font(TextStyle::new(11.0, 400.0)).color(p.muted));
     }
 
     let has_filter = s.app.type_filter.is_some() || !s.app.search.is_empty();
@@ -842,7 +846,7 @@ fn context_subbar(s: &UiModel, p: Palette, compact: bool) -> El {
         el().key("clear-filters-btn")
             .role("button")
             .label("Bỏ lọc")
-            .px(7.0)
+            .px(8.0)
             .py(2.0)
             .radius(999.0)
             .fill(p.pill)
@@ -853,12 +857,12 @@ fn context_subbar(s: &UiModel, p: Palette, compact: bool) -> El {
             })
             .child(
                 text("× Bỏ lọc")
-                    .font(TextStyle::new(10.0, 500.0))
+                    .font(TextStyle::new(11.0, 500.0))
                     .color(p.muted),
             )
     } else if s.app.active_pinboard_name().is_some() {
         text("Pinboard · ghim cố định")
-            .font(TextStyle::new(10.0, 400.0))
+            .font(TextStyle::new(11.0, 400.0))
             .color(p.muted)
     } else {
         el()
@@ -866,7 +870,7 @@ fn context_subbar(s: &UiModel, p: Palette, compact: bool) -> El {
 
     row()
         .w_full()
-        .h(22.0)
+        .h(26.0)
         .justify_between()
         .center_y()
         .child(filter_chips(s, p))
@@ -875,8 +879,8 @@ fn context_subbar(s: &UiModel, p: Palette, compact: bool) -> El {
 
 fn clip_card(s: &UiModel, idx: usize, clip: &Clip, p: Palette, compact: bool, now: i64) -> El {
     let selected = idx == s.app.selected_index;
-    let w = if compact { 206.0 } else { 242.0 };
-    let h = if compact { 158.0 } else { 192.0 };
+    let w = if compact { 248.0 } else { 276.0 };
+    let max_h = if compact { 232.0 } else { 244.0 };
     let hc = kind_color(clip.kind);
     let slot_badge = if idx < 9 {
         format!("Alt+{}", idx + 1)
@@ -948,41 +952,41 @@ fn clip_card(s: &UiModel, idx: usize, clip: &Clip, p: Palette, compact: bool, no
         relative_time(clip.copied_at, now)
     };
 
-    let pin_dots = row().gap(3.0).center_y().children(
+    let pin_dots = row().gap(3.5).center_y().children(
         clip.pinboard_ids
             .iter()
             .take(3)
             .filter_map(|pid| s.app.pinboards.iter().find(|pb| pb.id == *pid))
             .map(|pb| {
-                el().size(6.0, 6.0)
-                    .radius(3.0)
+                el().size(7.0, 7.0)
+                    .radius(3.5)
                     .fill(hex_or(&pb.color, p.accent))
             }),
     );
 
     let header = row()
         .w_full()
-        .h(if compact { 24.0 } else { 26.0 })
-        .px(9.0)
+        .h(if compact { 28.0 } else { 30.0 })
+        .px(10.0)
         .justify_between()
         .center_y()
         .fill(hc)
         .child(
             text(header_title)
-                .font(TextStyle::new(if compact { 10.0 } else { 10.5 }, 600.0))
+                .font(TextStyle::new(if compact { 11.5 } else { 12.0 }, 600.0))
                 .color(Color::WHITE),
         )
         .child(
             text(slot_badge)
-                .font(TextStyle::new(9.5, 500.0))
-                .color(rgba(1.0, 1.0, 1.0, 0.85)),
+                .font(TextStyle::new(if compact { 10.5 } else { 11.0 }, 500.0))
+                .color(rgba(1.0, 1.0, 1.0, 0.88)),
         );
 
     let body = col()
         .w_full()
         .grow(1.0)
-        .px(9.0)
-        .py(7.0)
+        .px(10.0)
+        .py(8.0)
         .role("button")
         .label(format!("Copy clip {}", idx + 1))
         .on_press(move |m: &mut UiModel, tx: &mut Tx| {
@@ -993,8 +997,8 @@ fn clip_card(s: &UiModel, idx: usize, clip: &Clip, p: Palette, compact: bool, no
 
     let footer = row()
         .w_full()
-        .h(if compact { 24.0 } else { 26.0 })
-        .px(8.0)
+        .h(if compact { 28.0 } else { 30.0 })
+        .px(9.0)
         .justify_between()
         .center_y()
         .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
@@ -1003,13 +1007,19 @@ fn clip_card(s: &UiModel, idx: usize, clip: &Clip, p: Palette, compact: bool, no
                 .gap(5.0)
                 .center_y()
                 .child(pin_dots)
-                .child(text(footer_left).font(TextStyle::new(9.5, 400.0)).color(p.muted)),
+                .child(
+                    text(footer_left)
+                        .font(TextStyle::new(if compact { 10.5 } else { 11.0 }, 400.0))
+                        .color(p.muted),
+                ),
         )
         .child(footer_actions);
 
     col()
         .key(format!("clip-card-{idx}"))
-        .size(w, h)
+        .w(w)
+        .h_full()
+        .max_h(max_h)
         .radius(radius::LG)
         .clip_rounded(radius::LG)
         .fill(p.card)
@@ -1090,8 +1100,7 @@ fn layout_bottom_strip(s: &UiModel, p: Palette, now: i64) -> El {
             .key("strip-scroll")
             .w_full()
             .grow(1.0)
-            .gap(10.0)
-            .items_center()
+            .gap(12.0)
             .scroll_x()
             .scroll_x_wheel(true)
             .children(
@@ -1109,7 +1118,7 @@ fn layout_bottom_strip(s: &UiModel, p: Palette, now: i64) -> El {
         .h_full()
         .fill(p.surface)
         .border_sides([1.0, 0.0, 0.0, 0.0], p.border_strong)
-        .px(14.0)
+        .px(16.0)
         .py(8.0)
         .gap(6.0)
         .child(top_toolbar(s, p, false))
@@ -1118,17 +1127,17 @@ fn layout_bottom_strip(s: &UiModel, p: Palette, now: i64) -> El {
         .child(
             row()
                 .w_full()
-                .h(14.0)
+                .h(18.0)
                 .justify_between()
                 .center_y()
                 .child(
                     text("←/→ Chọn · Enter Copy · Shift+Enter Plain · Space Quick Look · Ctrl+P Pin · Ctrl+S Stack · Tab Đổi tab")
-                        .font(TextStyle::new(10.0, 400.0))
+                        .font(TextStyle::new(11.0, 400.0))
                         .color(p.muted),
                 )
                 .child(
                     text(format!("{} mục", s.app.clips.len()))
-                        .font(TextStyle::new(10.0, 500.0))
+                        .font(TextStyle::new(11.0, 500.0))
                         .color(p.muted),
                 ),
         )
@@ -1180,12 +1189,12 @@ fn preview_pane(s: &UiModel, p: Palette, now: i64, is_quick_look: bool) -> El {
                 .gap(12.0)
                 .child(
                     el().w_full()
-                        .h(if is_quick_look { 86.0 } else { 120.0 })
+                        .h(if is_quick_look { 96.0 } else { 128.0 })
                         .radius(radius::MD)
                         .fill(swatch)
                         .border(1.0, p.border_strong),
                 )
-                .child(text(raw).font(TextStyle::new(16.0, 600.0).mono()).color(p.text))
+                .child(text(raw).font(TextStyle::new(18.0, 600.0).mono()).color(p.text))
         }
         ClipKind::Code => col()
             .grow(1.0)
@@ -1193,7 +1202,7 @@ fn preview_pane(s: &UiModel, p: Palette, now: i64, is_quick_look: bool) -> El {
             .scroll(ScrollSpec::default())
             .child(
                 text(clip.text_content.as_deref().unwrap_or(""))
-                    .font(TextStyle::new(11.5, 400.0).mono().lh(17.5))
+                    .font(TextStyle::new(12.5, 400.0).mono().lh(18.5))
                     .wrap()
                     .color(p.code_fg),
             ),
@@ -1203,7 +1212,7 @@ fn preview_pane(s: &UiModel, p: Palette, now: i64, is_quick_look: bool) -> El {
             .scroll(ScrollSpec::default())
             .child(
                 text(clip.text_content.as_deref().unwrap_or(""))
-                    .font(TextStyle::new(12.5, 400.0).lh(19.0))
+                    .font(TextStyle::new(13.5, 400.0).lh(20.5))
                     .wrap()
                     .color(p.text),
             ),
@@ -1353,8 +1362,8 @@ fn preview_pane(s: &UiModel, p: Palette, now: i64, is_quick_look: bool) -> El {
                     row()
                         .gap(6.0)
                         .center_y()
-                        .child(el().size(8.0, 8.0).radius(4.0).fill(hc))
-                        .child(text(meta_line).font(TextStyle::new(11.0, 600.0)).color(p.muted)),
+                        .child(el().size(9.0, 9.0).radius(4.5).fill(hc))
+                        .child(text(meta_line).font(TextStyle::new(12.0, 600.0)).color(p.muted)),
                 )
                 .child(header_right),
         )
@@ -1382,7 +1391,7 @@ fn layout_spotlight(s: &UiModel, p: Palette, now: i64) -> El {
                             .as_deref()
                             .unwrap_or("")
                             .replace('\n', " "),
-                        32,
+                        34,
                     ),
                 };
                 let pin_dots = row().gap(2.5).center_y().children(
@@ -1409,8 +1418,8 @@ fn layout_spotlight(s: &UiModel, p: Palette, now: i64) -> El {
                 row()
                     .key(format!("sp-row-{i}"))
                     .w_full()
-                    .h(38.0)
-                    .px(10.0)
+                    .h(42.0)
+                    .px(12.0)
                     .gap(8.0)
                     .center_y()
                     .justify_between()
@@ -1436,14 +1445,14 @@ fn layout_spotlight(s: &UiModel, p: Palette, now: i64) -> El {
                     })
                     .child(
                         row()
-                            .gap(7.0)
+                            .gap(8.0)
                             .center_y()
                             .grow(1.0)
-                            .child(el().size(8.0, 8.0).radius(4.0).fill(kind_color(c.kind)))
+                            .child(el().size(9.0, 9.0).radius(4.5).fill(kind_color(c.kind)))
                             .child(
                                 text(title)
                                     .font(TextStyle::new(
-                                        12.0,
+                                        13.0,
                                         if selected { 600.0 } else { 400.0 },
                                     ))
                                     .color(p.text),
@@ -1456,7 +1465,7 @@ fn layout_spotlight(s: &UiModel, p: Palette, now: i64) -> El {
                             .child(pin_dots)
                             .child(
                                 text(right_meta)
-                                    .font(TextStyle::new(9.5, 500.0))
+                                    .font(TextStyle::new(11.0, 500.0))
                                     .color(p.muted),
                             ),
                     )
@@ -1487,7 +1496,7 @@ fn layout_spotlight(s: &UiModel, p: Palette, now: i64) -> El {
                 .grow(1.0)
                 .child(
                     col()
-                        .w(360.0)
+                        .w(380.0)
                         .h_full()
                         .border_sides([0.0, 1.0, 0.0, 0.0], p.border)
                         .child(list_col),
@@ -1497,36 +1506,48 @@ fn layout_spotlight(s: &UiModel, p: Palette, now: i64) -> El {
         .child(
             row()
                 .w_full()
+                .h(26.0)
                 .px(14.0)
-                .py(6.0)
                 .justify_between()
                 .center_y()
                 .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
                 .child(
                     text("↑/↓ Chọn · Enter Copy · Shift+Enter Plain · Alt+1..9 Nhanh · Ctrl+P Pin · Ctrl+S Stack · Tab Đổi tab")
-                        .font(TextStyle::new(10.0, 400.0))
+                        .font(TextStyle::new(11.0, 400.0))
                         .color(p.muted),
                 )
                 .child(
                     text(format!("{} mục", s.app.clips.len()))
-                        .font(TextStyle::new(10.0, 500.0))
+                        .font(TextStyle::new(11.0, 500.0))
                         .color(p.muted),
                 ),
         )
 }
 
-fn quick_look_drawer(s: &UiModel, p: Palette, now: i64, width: f32, height: f32) -> El {
+fn quick_look_drawer(
+    s: &UiModel,
+    p: Palette,
+    now: i64,
+    width: Option<f32>,
+    height: Option<f32>,
+) -> El {
     let inner = preview_pane(s, p, now, true);
-    col()
+    let mut drawer = col()
         .key("quick-look-drawer")
-        .w(width)
-        .h(height)
         .radius(radius::LG)
         .clip_rounded(radius::LG)
         .border(1.0, p.accent)
         .fill(p.surface)
         .motion(motion::SNAPPY)
-        .child(inner)
+        .child(inner);
+    drawer = match width {
+        Some(w) => drawer.w(w),
+        None => drawer.w_full(),
+    };
+    match height {
+        Some(h) => drawer.h(h),
+        None => drawer.grow(1.0),
+    }
 }
 
 fn layout_floating_dock(s: &UiModel, p: Palette, now: i64) -> El {
@@ -1537,8 +1558,7 @@ fn layout_floating_dock(s: &UiModel, p: Palette, now: i64) -> El {
             .key("dock-scroll")
             .w_full()
             .grow(1.0)
-            .gap(8.0)
-            .items_center()
+            .gap(10.0)
             .scroll_x()
             .scroll_x_wheel(true)
             .children(
@@ -1550,12 +1570,13 @@ fn layout_floating_dock(s: &UiModel, p: Palette, now: i64) -> El {
             )
     };
 
+    let dock_grow = if s.app.quick_look { 1.15 } else { 1.0 };
     let dock = col()
         .w_full()
-        .h(262.0)
-        .px(12.0)
+        .grow(dock_grow)
+        .px(14.0)
         .py(8.0)
-        .gap(5.0)
+        .gap(6.0)
         .radius(18.0)
         .clip_rounded(18.0)
         .fill(p.surface)
@@ -1566,17 +1587,17 @@ fn layout_floating_dock(s: &UiModel, p: Palette, now: i64) -> El {
         .child(
             row()
                 .w_full()
-                .h(14.0)
+                .h(18.0)
                 .justify_between()
                 .center_y()
                 .child(
                     text("Space: Quick Look · Enter: Copy · Shift+Enter: Plain · Ctrl+P: Pin · Ctrl+S: Stack")
-                        .font(TextStyle::new(10.0, 400.0))
+                        .font(TextStyle::new(11.0, 400.0))
                         .color(p.muted),
                 )
                 .child(
                     text(format!("{} mục", s.app.clips.len()))
-                        .font(TextStyle::new(10.0, 500.0))
+                        .font(TextStyle::new(11.0, 500.0))
                         .color(p.muted),
                 ),
         );
@@ -1586,13 +1607,13 @@ fn layout_floating_dock(s: &UiModel, p: Palette, now: i64) -> El {
         .w_full()
         .h_full()
         .fill(Color::TRANSPARENT)
-        .px(12.0)
-        .py(8.0)
-        .gap(10.0)
+        .px(6.0)
+        .py(4.0)
+        .gap(8.0)
         .justify_end()
         .items_center();
     if s.app.quick_look {
-        root = root.child(quick_look_drawer(s, p, now, 780.0, 244.0));
+        root = root.child(quick_look_drawer(s, p, now, None, None));
     }
     root.child(dock)
 }
@@ -1637,8 +1658,8 @@ fn settings_modal(s: &UiModel, p: Palette) -> El {
                     let fx = m.app.set_layout(layout);
                     m.emit_effects(fx, tx);
                 })
-                .child(text(title).font(TextStyle::new(12.0, 600.0)).color(p.text))
-                .child(text(desc).font(TextStyle::new(10.5, 400.0)).color(p.muted))
+                .child(text(title).font(TextStyle::new(13.0, 600.0)).color(p.text))
+                .child(text(desc).font(TextStyle::new(11.5, 400.0)).color(p.muted))
         }),
     );
 
@@ -1705,11 +1726,11 @@ fn settings_modal(s: &UiModel, p: Palette) -> El {
 
     let sheet = col()
         .key("settings-modal")
-        .w(580.0)
-        .max_h(480.0)
+        .w(640.0)
+        .max_h(540.0)
         .scroll(ScrollSpec::default())
-        .padding(18.0)
-        .gap(12.0)
+        .padding(20.0)
+        .gap(14.0)
         .radius(16.0)
         .fill(p.surface)
         .border(1.0, p.border_strong)
@@ -1720,7 +1741,7 @@ fn settings_modal(s: &UiModel, p: Palette) -> El {
                 .center_y()
                 .child(
                     text("Settings — ClipRune")
-                        .font(TextStyle::new(14.5, 600.0))
+                        .font(TextStyle::new(15.5, 600.0))
                         .color(p.text),
                 )
                 .child(
@@ -1734,15 +1755,15 @@ fn settings_modal(s: &UiModel, p: Palette) -> El {
         )
         .child(
             col()
-                .gap(5.0)
-                .child(text("Layout").font(TextStyle::new(11.0, 600.0)).color(p.muted))
+                .gap(6.0)
+                .child(text("Layout").font(TextStyle::new(12.5, 600.0)).color(p.muted))
                 .child(layout_cards),
         )
         .child(
             row()
                 .justify_between()
                 .center_y()
-                .child(text("Theme").font(TextStyle::new(11.5, 600.0)).color(p.muted))
+                .child(text("Theme").font(TextStyle::new(12.5, 600.0)).color(p.muted))
                 .child(theme_row),
         )
         .child(
@@ -1751,7 +1772,7 @@ fn settings_modal(s: &UiModel, p: Palette) -> El {
                 .center_y()
                 .child(
                     text("Max history (unpinned)")
-                        .font(TextStyle::new(11.5, 600.0))
+                        .font(TextStyle::new(12.5, 600.0))
                         .color(p.muted),
                 )
                 .child(history_row),
@@ -1762,7 +1783,7 @@ fn settings_modal(s: &UiModel, p: Palette) -> El {
                 .center_y()
                 .child(
                     text("Auto-paste")
-                        .font(TextStyle::new(11.5, 600.0))
+                        .font(TextStyle::new(12.5, 600.0))
                         .color(p.muted),
                 )
                 .child(auto_paste_row),
@@ -1862,8 +1883,8 @@ fn pin_picker_modal(s: &UiModel, p: Palette) -> El {
             row()
                 .key(format!("pin-row-{pb_id}"))
                 .w_full()
-                .h(34.0)
-                .px(8.0)
+                .h(38.0)
+                .px(10.0)
                 .gap(6.0)
                 .justify_between()
                 .center_y()
@@ -1884,7 +1905,7 @@ fn pin_picker_modal(s: &UiModel, p: Palette) -> El {
                             }
                         })
                         .child(el().size(9.0, 9.0).radius(4.5).fill(accent))
-                        .child(text(&pb.name).font(TextStyle::new(12.0, 500.0)).color(p.text))
+                        .child(text(&pb.name).font(TextStyle::new(13.0, 500.0)).color(p.text))
                         .children(selected_id.map(|_| {
                             text(if pinned { "Pinned" } else { "+ Pin" })
                                 .font(TextStyle::new(10.5, 600.0))
@@ -1975,11 +1996,11 @@ fn pin_picker_modal(s: &UiModel, p: Palette) -> El {
 
     let sheet = col()
         .key("pin-picker-modal")
-        .w(400.0)
-        .max_h(440.0)
+        .w(460.0)
+        .max_h(480.0)
         .scroll(ScrollSpec::default())
-        .padding(16.0)
-        .gap(10.0)
+        .padding(18.0)
+        .gap(12.0)
         .radius(14.0)
         .fill(p.surface)
         .border(1.0, p.border_strong)
@@ -1994,7 +2015,7 @@ fn pin_picker_modal(s: &UiModel, p: Palette) -> El {
                     } else {
                         "Quản lý Pinboard"
                     })
-                    .font(TextStyle::new(13.5, 600.0))
+                    .font(TextStyle::new(14.5, 600.0))
                     .color(p.text),
                 )
                 .child(
@@ -2095,7 +2116,7 @@ pub fn view(s: &UiModel, cx: &mut Cx<UiModel>) -> El {
                 .hit()
                 .fill(rgba(0.0, 0.0, 0.0, 0.48))
                 .center()
-                .child(quick_look_drawer(s, p, now, 680.0, 250.0)),
+                .child(quick_look_drawer(s, p, now, Some(780.0), Some(266.0))),
         );
     }
 
