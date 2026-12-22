@@ -1,0 +1,426 @@
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import Meta from 'gi://Meta';
+import Shell from 'gi://Shell';
+
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const SECRET_HINT_MIME = 'x-kde-passwordManagerHint';
+const TEXT_DECODER = new TextDecoder('utf-8');
+
+function runtimeDir() {
+    return GLib.get_user_runtime_dir() || `/tmp/cliprune-${GLib.get_real_name()}`;
+}
+
+function socketPath() {
+    return GLib.build_filenamev([runtimeDir(), 'cliprune.sock']);
+}
+
+function tempImageDir() {
+    return GLib.build_filenamev([runtimeDir(), 'cliprune']);
+}
+
+function isClipRuneWindow(win) {
+    if (!win)
+        return false;
+    const wm = (win.get_wm_class?.() || '').toLowerCase();
+    const gtkId = (win.get_gtk_application_id?.() || '').toLowerCase();
+    const title = (win.get_title?.() || '').toLowerCase();
+    return wm === 'cliprune' || gtkId === 'cliprune' || title === 'cliprune';
+}
+
+function hasMime(mimes, target) {
+    const lower = target.toLowerCase();
+    return mimes.some(m => {
+        const ml = m.toLowerCase();
+        return ml === lower || ml.startsWith(`${lower};`);
+    });
+}
+
+function pickMime(mimes, target) {
+    const lower = target.toLowerCase();
+    return mimes.find(m => m.toLowerCase() === lower)
+        || mimes.find(m => m.toLowerCase().startsWith(`${lower};`))
+        || null;
+}
+
+export default class ClipRuneBridgeExtension extends Extension {
+    enable() {
+        this._conn = null;
+        this._inStream = null;
+        this._outStream = null;
+        this._cancellable = new Gio.Cancellable();
+        this._reconnectTimer = 0;
+        this._backoffMs = 2000;
+        this._seq = 0;
+        this._destroyed = false;
+        this._lastPlacement = {layout: 'bottom_strip', quick_look: false, visible: false};
+        this._clipWindow = null;
+        this._prevWindow = null;
+        this._winSignals = [];
+
+        this._selection = global.display.get_selection();
+        this._selHandlerId = this._selection.connect(
+            'owner-changed',
+            (_sel, selType, _source) => {
+                if (selType === Meta.SelectionType.SELECTION_CLIPBOARD)
+                    this._onClipboardChanged().catch(() => {});
+            }
+        );
+
+        this._winCreatedId = global.display.connect('window-created', (_d, win) => {
+            this._maybeTrackWindow(win);
+        });
+        this._focusWinId = global.display.connect('notify::focus-window', () => {
+            const w = global.display.get_focus_window();
+            if (w && !isClipRuneWindow(w))
+                this._prevWindow = w;
+        });
+
+        for (const actor of global.get_window_actors()) {
+            const w = actor.get_meta_window();
+            if (isClipRuneWindow(w))
+                this._maybeTrackWindow(w);
+        }
+
+        this._connectSocket();
+    }
+
+    disable() {
+        this._destroyed = true;
+        if (this._reconnectTimer) {
+            GLib.source_remove(this._reconnectTimer);
+            this._reconnectTimer = 0;
+        }
+        if (this._selHandlerId) {
+            this._selection.disconnect(this._selHandlerId);
+            this._selHandlerId = 0;
+        }
+        if (this._winCreatedId) {
+            global.display.disconnect(this._winCreatedId);
+            this._winCreatedId = 0;
+        }
+        if (this._focusWinId) {
+            global.display.disconnect(this._focusWinId);
+            this._focusWinId = 0;
+        }
+        this._disconnectTrackedWindow();
+        this._closeSocket();
+        if (this._cancellable) {
+            this._cancellable.cancel();
+            this._cancellable = null;
+        }
+        this._prevWindow = null;
+    }
+
+    _disconnectTrackedWindow() {
+        if (this._clipWindow) {
+            for (const id of this._winSignals)
+                this._clipWindow.disconnect(id);
+        }
+        this._winSignals = [];
+        this._clipWindow = null;
+    }
+
+    _maybeTrackWindow(win) {
+        if (!isClipRuneWindow(win))
+            return;
+        this._disconnectTrackedWindow();
+        this._clipWindow = win;
+        this._winSignals.push(win.connect('shown', () => {
+            this._applyPlacement(this._lastPlacement);
+        }));
+        this._winSignals.push(win.connect('unmanaged', () => {
+            this._disconnectTrackedWindow();
+            this._restorePrevFocus();
+        }));
+        this._applyPlacement(this._lastPlacement);
+    }
+
+    _restorePrevFocus() {
+        const prev = this._prevWindow;
+        if (prev && prev.get_compositor_private?.()) {
+            try {
+                prev.activate(global.get_current_time());
+            } catch (_e) {
+                // Window closed in the meantime.
+            }
+        }
+    }
+
+    _applyPlacement(place) {
+        this._lastPlacement = place;
+        if (!place.visible) {
+            this._restorePrevFocus();
+            return;
+        }
+        const win = this._clipWindow;
+        if (!win)
+            return;
+        try {
+            const monitor = Main.layoutManager.currentMonitor
+                ? Main.layoutManager.currentMonitor.index
+                : Main.layoutManager.primaryIndex;
+            const wa = Main.layoutManager.getWorkAreaForMonitor(monitor);
+            let x = wa.x;
+            let y = wa.y;
+            let w = wa.width;
+            let h = 305;
+
+            if (place.layout === 'spotlight') {
+                w = Math.min(880, wa.width - 40);
+                h = Math.min(520, wa.height - 40);
+                x = wa.x + Math.round((wa.width - w) / 2);
+                y = wa.y + Math.round((wa.height - h) / 2);
+            } else if (place.layout === 'floating_dock') {
+                w = Math.min(940, wa.width - 40);
+                h = place.quick_look ? Math.min(500, wa.height - 40) : 280;
+                x = wa.x + Math.round((wa.width - w) / 2);
+                y = wa.y + wa.height - h - 16;
+            } else {
+                h = Math.min(305, wa.height);
+                x = wa.x;
+                y = wa.y + wa.height - h;
+            }
+
+            win.make_above();
+            win.move_resize_frame(true, x, y, w, h);
+            win.activate(global.get_current_time());
+        } catch (_e) {
+            // Best-effort placement.
+        }
+    }
+
+    _closeSocket() {
+        this._inStream = null;
+        this._outStream = null;
+        if (this._conn) {
+            try {
+                this._conn.close(null);
+            } catch (_e) {}
+            this._conn = null;
+        }
+    }
+
+    _scheduleReconnect() {
+        if (this._destroyed || this._reconnectTimer)
+            return;
+        const delay = this._backoffMs;
+        this._backoffMs = Math.min(this._backoffMs * 2, 10000);
+        this._reconnectTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delay, () => {
+            this._reconnectTimer = 0;
+            this._connectSocket();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _connectSocket() {
+        if (this._destroyed || this._conn)
+            return;
+        const path = socketPath();
+        if (!GLib.file_test(path, GLib.FileTest.EXISTS)) {
+            this._scheduleReconnect();
+            return;
+        }
+        const client = new Gio.SocketClient();
+        const addr = Gio.UnixSocketAddress.new(path);
+        client.connect_async(addr, this._cancellable, (c, res) => {
+            if (this._destroyed)
+                return;
+            try {
+                this._conn = c.connect_finish(res);
+                this._backoffMs = 2000;
+                this._inStream = new Gio.DataInputStream({
+                    base_stream: this._conn.get_input_stream(),
+                });
+                this._outStream = this._conn.get_output_stream();
+                this._sendJson({cmd: 'ext-hello'});
+                this._readLoop();
+            } catch (_e) {
+                this._closeSocket();
+                this._scheduleReconnect();
+            }
+        });
+    }
+
+    _readLoop() {
+        if (this._destroyed || !this._inStream)
+            return;
+        this._inStream.read_line_async(GLib.PRIORITY_DEFAULT, this._cancellable, (stream, res) => {
+            if (this._destroyed)
+                return;
+            try {
+                const [bytes] = stream.read_line_finish_utf8(res);
+                if (bytes === null) {
+                    this._closeSocket();
+                    this._scheduleReconnect();
+                    return;
+                }
+                if (bytes.trim().length > 0) {
+                    try {
+                        const msg = JSON.parse(bytes);
+                        if (msg.event === 'place')
+                            this._applyPlacement(msg);
+                    } catch (_e) {}
+                }
+                this._readLoop();
+            } catch (_e) {
+                this._closeSocket();
+                this._scheduleReconnect();
+            }
+        });
+    }
+
+    _sendJson(obj) {
+        if (!this._outStream)
+            return;
+        try {
+            const payload = `${JSON.stringify(obj)}\n`;
+            this._outStream.write_all(payload, this._cancellable);
+        } catch (_e) {
+            this._closeSocket();
+            this._scheduleReconnect();
+        }
+    }
+
+    _transferMime(mime) {
+        return new Promise((resolve) => {
+            const mem = Gio.MemoryOutputStream.new_resizable();
+            this._selection.transfer_async(
+                Meta.SelectionType.SELECTION_CLIPBOARD,
+                mime,
+                -1,
+                mem,
+                this._cancellable,
+                (sel, res) => {
+                    try {
+                        sel.transfer_finish(res);
+                        mem.close(null);
+                        const gbytes = mem.steal_as_bytes();
+                        resolve(gbytes ? gbytes.toArray() : null);
+                    } catch (_e) {
+                        resolve(null);
+                    }
+                }
+            );
+        });
+    }
+
+    async _onClipboardChanged() {
+        if (this._destroyed || !this._conn)
+            return;
+
+        const focusWin = global.display.get_focus_window();
+        if (isClipRuneWindow(focusWin))
+            return;
+
+        const tracker = Shell.WindowTracker.get_default();
+        const focusApp = tracker?.focus_app || null;
+        const sourceApp = focusApp?.get_name?.() || null;
+        const sourceAppId = focusApp?.get_id?.() || null;
+
+        let mimeTypes = [];
+        try {
+            mimeTypes = this._selection.get_mime_types(Meta.SelectionType.SELECTION_CLIPBOARD) || [];
+        } catch (_e) {
+            return;
+        }
+        if (mimeTypes.length === 0)
+            return;
+
+        if (hasMime(mimeTypes, SECRET_HINT_MIME)) {
+            const secretMime = pickMime(mimeTypes, SECRET_HINT_MIME);
+            const raw = secretMime ? await this._transferMime(secretMime) : null;
+            const hint = raw ? TEXT_DECODER.decode(raw).trim().toLowerCase() : '';
+            if (hint === 'secret') {
+                this._sendJson({cmd: 'ingest', mime_types: mimeTypes, password_secret: true});
+                return;
+            }
+        }
+
+        const hasText = hasMime(mimeTypes, 'text/plain')
+            || hasMime(mimeTypes, 'UTF8_STRING')
+            || hasMime(mimeTypes, 'STRING');
+        const hasUri = hasMime(mimeTypes, 'text/uri-list');
+        const hasPng = hasMime(mimeTypes, 'image/png');
+
+        if (hasUri) {
+            const uriMime = pickMime(mimeTypes, 'text/uri-list');
+            const raw = uriMime ? await this._transferMime(uriMime) : null;
+            if (!raw || raw.length === 0)
+                return;
+            this._sendJson({
+                cmd: 'ingest',
+                mime_types: mimeTypes,
+                uri_list: TEXT_DECODER.decode(raw),
+                source_app: sourceApp,
+                source_app_id: sourceAppId,
+                password_secret: false,
+            });
+            return;
+        }
+
+        if (hasPng && !hasText) {
+            const pngMime = pickMime(mimeTypes, 'image/png');
+            const raw = pngMime ? await this._transferMime(pngMime) : null;
+            if (!raw || raw.length === 0 || raw.length > MAX_IMAGE_BYTES)
+                return;
+            const dir = tempImageDir();
+            GLib.mkdir_with_parents(dir, 0o700);
+            this._seq += 1;
+            const path = GLib.build_filenamev([
+                dir,
+                `incoming-${Date.now()}-${this._seq}.png`,
+            ]);
+            try {
+                const file = Gio.File.new_for_path(path);
+                const stream = file.replace(
+                    null,
+                    false,
+                    Gio.FileCreateFlags.PRIVATE | Gio.FileCreateFlags.REPLACE_DESTINATION,
+                    this._cancellable
+                );
+                stream.write_all(raw, this._cancellable);
+                stream.close(null);
+                this._sendJson({
+                    cmd: 'ingest',
+                    mime_types: mimeTypes,
+                    image_temp_path: path,
+                    source_app: sourceApp,
+                    source_app_id: sourceAppId,
+                    password_secret: false,
+                });
+            } catch (_e) {}
+            return;
+        }
+
+        if (hasText) {
+            const txtMime = pickMime(mimeTypes, 'text/plain;charset=utf-8')
+                || pickMime(mimeTypes, 'text/plain')
+                || pickMime(mimeTypes, 'UTF8_STRING')
+                || pickMime(mimeTypes, 'STRING');
+            const raw = txtMime ? await this._transferMime(txtMime) : null;
+            if (!raw || raw.length === 0)
+                return;
+            const text = TEXT_DECODER.decode(raw);
+            let html = null;
+            if (hasMime(mimeTypes, 'text/html')) {
+                const htmlMime = pickMime(mimeTypes, 'text/html');
+                const hRaw = htmlMime ? await this._transferMime(htmlMime) : null;
+                if (hRaw && hRaw.length > 0 && hRaw.length <= 512 * 1024)
+                    html = TEXT_DECODER.decode(hRaw);
+            }
+            this._sendJson({
+                cmd: 'ingest',
+                mime_types: mimeTypes,
+                text,
+                html,
+                source_app: sourceApp,
+                source_app_id: sourceAppId,
+                password_secret: false,
+            });
+        }
+    }
+}

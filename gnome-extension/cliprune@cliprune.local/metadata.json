@@ -1,0 +1,7 @@
+{
+  "uuid": "cliprune@cliprune.local",
+  "name": "ClipRune Bridge",
+  "description": "Passive Meta.Selection clipboard observer, source-app metadata, and native Wayland work-area anchoring bridge for ClipRune.",
+  "shell-version": ["50"],
+  "version": 1
+}
