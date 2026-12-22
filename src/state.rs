@@ -1,0 +1,565 @@
+use crate::classify::ClipKind;
+use crate::store::{
+    AutoPasteMode, Clip, ClipQuery, LayoutKind, NewClip, Pinboard, QueryTab, Settings, Store,
+    StoreError, ThemeMode,
+};
+
+pub const BLUR_GRACE_MS: i64 = 250;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BridgeStatus {
+    GnomeExtension,
+    DataControl,
+    Unavailable,
+}
+
+impl BridgeStatus {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::GnomeExtension => "GNOME Extension connected",
+            Self::DataControl => "Wayland data-control active",
+            Self::Unavailable => "Not connected — run scripts/install-gnome-ext.sh",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiEffect {
+    CopyAndHide {
+        clip: Clip,
+        plain_text: bool,
+        pop_stack_pos: Option<i64>,
+    },
+    CopyText(String),
+    HidePanel,
+    SyncPlacement {
+        layout: LayoutKind,
+        quick_look: bool,
+        visible: bool,
+    },
+    NotifyPaused(bool),
+    Quit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionKey {
+    Left,
+    Right,
+    Up,
+    Down,
+    Enter,
+    ShiftEnter,
+    QuickSlot(usize),
+    Space,
+    CtrlSpace,
+    Tab,
+    ShiftTab,
+    FocusSearch,
+    CtrlP,
+    CtrlS,
+    CtrlShiftS,
+    OpenSettings,
+    Delete,
+    Escape,
+    ShiftLeft,
+    ShiftRight,
+    ShiftUp,
+    ShiftDown,
+}
+
+pub struct AppState {
+    pub store: Store,
+    pub settings: Settings,
+    pub tab: QueryTab,
+    pub type_filter: Option<ClipKind>,
+    pub search: String,
+    pub search_focused: bool,
+    pub clips: Vec<Clip>,
+    pub pinboards: Vec<Pinboard>,
+    pub selected_index: usize,
+    pub quick_look: bool,
+    pub settings_open: bool,
+    pub pin_picker_open: bool,
+    pub confirm_clear_history: bool,
+    pub stack_recording: bool,
+    pub new_pinboard_draft: String,
+    pub bridge_status: BridgeStatus,
+    pub ydotool_ok: bool,
+    pub last_shown_at_ms: i64,
+    pub visible: bool,
+    pub toast: Option<(String, i64)>,
+    pub counts: (usize, usize, usize),
+}
+
+impl AppState {
+    pub fn new(
+        store: Store,
+        bridge_status: BridgeStatus,
+        ydotool_ok: bool,
+    ) -> Result<Self, StoreError> {
+        let settings = store.load_settings()?;
+        let mut st = Self {
+            store,
+            settings,
+            tab: QueryTab::History,
+            type_filter: None,
+            search: String::new(),
+            search_focused: false,
+            clips: Vec::new(),
+            pinboards: Vec::new(),
+            selected_index: 0,
+            quick_look: false,
+            settings_open: false,
+            pin_picker_open: false,
+            confirm_clear_history: false,
+            stack_recording: false,
+            new_pinboard_draft: String::new(),
+            bridge_status,
+            ydotool_ok,
+            last_shown_at_ms: 0,
+            visible: false,
+            toast: None,
+            counts: (0, 0, 0),
+        };
+        st.refresh()?;
+        Ok(st)
+    }
+
+    pub fn refresh(&mut self) -> Result<(), StoreError> {
+        self.pinboards = self.store.list_pinboards()?;
+        if let QueryTab::Pinboard(id) = self.tab
+            && !self.pinboards.iter().any(|p| p.id == id)
+        {
+            self.tab = QueryTab::History;
+        }
+        self.clips = self.store.list_clips(&ClipQuery {
+            tab: self.tab.clone(),
+            kind: self.type_filter,
+            search: self.search.clone(),
+        })?;
+        self.counts = self.store.counts()?;
+        if self.clips.is_empty() {
+            self.selected_index = 0;
+        } else if self.selected_index >= self.clips.len() {
+            self.selected_index = self.clips.len() - 1;
+        }
+        Ok(())
+    }
+
+    pub fn selected_clip(&self) -> Option<&Clip> {
+        self.clips.get(self.selected_index)
+    }
+
+    pub fn set_tab(&mut self, tab: QueryTab) {
+        self.tab = tab;
+        self.selected_index = 0;
+        self.pin_picker_open = false;
+        let _ = self.refresh();
+    }
+
+    pub fn set_type_filter(&mut self, kind: Option<ClipKind>) {
+        self.type_filter = kind;
+        self.selected_index = 0;
+        let _ = self.refresh();
+    }
+
+    pub fn set_search(&mut self, query: String) {
+        self.search = query;
+        self.selected_index = 0;
+        let _ = self.refresh();
+    }
+
+    pub fn set_toast(&mut self, msg: impl Into<String>, now_ms: i64) {
+        self.toast = Some((msg.into(), now_ms + 2600));
+    }
+
+    fn placement_effect(&self) -> UiEffect {
+        UiEffect::SyncPlacement {
+            layout: self.settings.layout,
+            quick_look: self.quick_look,
+            visible: self.visible,
+        }
+    }
+
+    pub fn on_show(&mut self, now_ms: i64, tab: Option<QueryTab>) -> Vec<UiEffect> {
+        self.visible = true;
+        self.last_shown_at_ms = now_ms;
+        self.selected_index = 0;
+        self.search_focused = false;
+        self.pin_picker_open = false;
+        self.confirm_clear_history = false;
+        if let Some(t) = tab {
+            self.tab = t;
+        }
+        let _ = self.refresh();
+        vec![self.placement_effect()]
+    }
+
+    pub fn on_hide(&mut self) -> Vec<UiEffect> {
+        self.visible = false;
+        self.settings_open = false;
+        self.pin_picker_open = false;
+        self.confirm_clear_history = false;
+        self.quick_look = false;
+        vec![self.placement_effect(), UiEffect::HidePanel]
+    }
+
+    fn cycle_tab(&mut self, forward: bool) {
+        let mut order = Vec::with_capacity(self.pinboards.len() + 2);
+        order.push(QueryTab::History);
+        for pb in &self.pinboards {
+            order.push(QueryTab::Pinboard(pb.id));
+        }
+        order.push(QueryTab::Stack);
+
+        let cur = order.iter().position(|t| *t == self.tab).unwrap_or(0);
+        let next = if forward {
+            (cur + 1) % order.len()
+        } else {
+            (cur + order.len() - 1) % order.len()
+        };
+        self.set_tab(order[next].clone());
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        if self.clips.is_empty() {
+            self.selected_index = 0;
+            return;
+        }
+        let max = self.clips.len() as isize - 1;
+        let next = (self.selected_index as isize + delta).clamp(0, max);
+        self.selected_index = next as usize;
+    }
+
+    pub fn handle_key(&mut self, key: ActionKey, now_ms: i64) -> Vec<UiEffect> {
+        match key {
+            ActionKey::Left => {
+                if self.settings.layout != LayoutKind::Spotlight {
+                    self.move_selection(-1);
+                }
+                Vec::new()
+            }
+            ActionKey::Right => {
+                if self.settings.layout != LayoutKind::Spotlight {
+                    self.move_selection(1);
+                }
+                Vec::new()
+            }
+            ActionKey::Up => {
+                if self.settings.layout == LayoutKind::Spotlight {
+                    self.move_selection(-1);
+                }
+                Vec::new()
+            }
+            ActionKey::Down => {
+                if self.settings.layout == LayoutKind::Spotlight {
+                    self.move_selection(1);
+                }
+                Vec::new()
+            }
+            ActionKey::Enter => self.activate_primary(false, now_ms),
+            ActionKey::ShiftEnter => self.activate_primary(true, now_ms),
+            ActionKey::QuickSlot(slot) => {
+                if (1..=9).contains(&slot) {
+                    self.copy_clip_at(slot - 1, false, now_ms)
+                } else {
+                    Vec::new()
+                }
+            }
+            ActionKey::Space => {
+                if !self.search_focused || self.search.trim().is_empty() {
+                    self.quick_look = !self.quick_look;
+                    return vec![self.placement_effect()];
+                }
+                Vec::new()
+            }
+            ActionKey::CtrlSpace => {
+                self.quick_look = !self.quick_look;
+                vec![self.placement_effect()]
+            }
+            ActionKey::Tab => {
+                self.cycle_tab(true);
+                Vec::new()
+            }
+            ActionKey::ShiftTab => {
+                self.cycle_tab(false);
+                Vec::new()
+            }
+            ActionKey::FocusSearch => {
+                self.search_focused = true;
+                Vec::new()
+            }
+            ActionKey::CtrlP => {
+                if self.selected_clip().is_some() {
+                    self.pin_picker_open = !self.pin_picker_open;
+                }
+                Vec::new()
+            }
+            ActionKey::CtrlS => {
+                self.push_selected_to_stack(now_ms);
+                Vec::new()
+            }
+            ActionKey::CtrlShiftS => {
+                self.toggle_stack_recording(now_ms);
+                Vec::new()
+            }
+            ActionKey::OpenSettings => {
+                self.settings_open = !self.settings_open;
+                self.confirm_clear_history = false;
+                if self.settings_open {
+                    self.pin_picker_open = false;
+                }
+                Vec::new()
+            }
+            ActionKey::Delete => {
+                self.delete_selected(now_ms);
+                Vec::new()
+            }
+            ActionKey::ShiftLeft => {
+                if self.tab == QueryTab::Stack && self.settings.layout != LayoutKind::Spotlight {
+                    self.reorder_selected_stack(-1);
+                }
+                Vec::new()
+            }
+            ActionKey::ShiftRight => {
+                if self.tab == QueryTab::Stack && self.settings.layout != LayoutKind::Spotlight {
+                    self.reorder_selected_stack(1);
+                }
+                Vec::new()
+            }
+            ActionKey::ShiftUp => {
+                if self.tab == QueryTab::Stack && self.settings.layout == LayoutKind::Spotlight {
+                    self.reorder_selected_stack(-1);
+                }
+                Vec::new()
+            }
+            ActionKey::ShiftDown => {
+                if self.tab == QueryTab::Stack && self.settings.layout == LayoutKind::Spotlight {
+                    self.reorder_selected_stack(1);
+                }
+                Vec::new()
+            }
+            ActionKey::Escape => {
+                if self.pin_picker_open {
+                    self.pin_picker_open = false;
+                    return Vec::new();
+                }
+                if self.settings_open {
+                    self.settings_open = false;
+                    self.confirm_clear_history = false;
+                    return Vec::new();
+                }
+                if self.quick_look {
+                    self.quick_look = false;
+                    return vec![self.placement_effect()];
+                }
+                if !self.search.is_empty() {
+                    self.set_search(String::new());
+                    return Vec::new();
+                }
+                self.on_hide()
+            }
+        }
+    }
+
+    fn activate_primary(&mut self, plain_text: bool, now_ms: i64) -> Vec<UiEffect> {
+        if self.tab == QueryTab::Stack {
+            // In Stack tab, Enter / Shift+Enter always pop the FIFO head (#1).
+            if let Ok(Some(head)) = self.store.stack_pop_head() {
+                let pos = head.stack_position;
+                let _ = self.refresh();
+                self.visible = false;
+                self.quick_look = false;
+                return vec![
+                    UiEffect::CopyAndHide {
+                        clip: head,
+                        plain_text,
+                        pop_stack_pos: pos,
+                    },
+                    self.placement_effect(),
+                ];
+            }
+            self.set_toast("Paste Stack đang trống", now_ms);
+            return Vec::new();
+        }
+        self.copy_clip_at(self.selected_index, plain_text, now_ms)
+    }
+
+    pub fn copy_clip_at(&mut self, index: usize, plain_text: bool, now_ms: i64) -> Vec<UiEffect> {
+        let Some(clip) = self.clips.get(index).cloned() else {
+            return Vec::new();
+        };
+        let pop_stack_pos = if self.tab == QueryTab::Stack {
+            if let Some(pos) = clip.stack_position {
+                let _ = self.store.stack_pop_position(pos);
+                Some(pos)
+            } else {
+                None
+            }
+        } else {
+            let _ = self.store.bump_clip(clip.id, now_ms);
+            None
+        };
+        let _ = self.refresh();
+        self.visible = false;
+        self.quick_look = false;
+        vec![
+            UiEffect::CopyAndHide {
+                clip,
+                plain_text,
+                pop_stack_pos,
+            },
+            self.placement_effect(),
+        ]
+    }
+
+    pub fn handle_blur(&mut self, now_ms: i64) -> Vec<UiEffect> {
+        if !self.visible
+            || self.settings_open
+            || self.pin_picker_open
+            || now_ms.saturating_sub(self.last_shown_at_ms) < BLUR_GRACE_MS
+        {
+            return Vec::new();
+        }
+        self.on_hide()
+    }
+
+    pub fn on_ingest(&mut self, clip: NewClip, _now_ms: i64) -> Result<bool, StoreError> {
+        if self.settings.paused {
+            return Ok(false);
+        }
+        let (stored, _) = self.store.insert_or_bump_clip(clip)?;
+        if self.stack_recording {
+            self.store.stack_push(stored.id)?;
+        }
+        self.refresh()?;
+        Ok(true)
+    }
+
+    pub fn set_layout(&mut self, layout: LayoutKind) -> Vec<UiEffect> {
+        self.settings.layout = layout;
+        let _ = self.store.save_settings(&self.settings);
+        vec![self.placement_effect()]
+    }
+
+    pub fn set_theme(&mut self, theme: ThemeMode) {
+        self.settings.theme = theme;
+        let _ = self.store.save_settings(&self.settings);
+    }
+
+    pub fn set_max_history(&mut self, max_history: usize) {
+        self.settings.max_history = max_history;
+        let _ = self.store.save_settings(&self.settings);
+    }
+
+    pub fn set_auto_paste(&mut self, mode: AutoPasteMode) {
+        self.settings.auto_paste = mode;
+        let _ = self.store.save_settings(&self.settings);
+    }
+
+    pub fn toggle_paused(&mut self) -> Vec<UiEffect> {
+        self.settings.paused = !self.settings.paused;
+        let _ = self.store.save_settings(&self.settings);
+        vec![UiEffect::NotifyPaused(self.settings.paused)]
+    }
+
+    pub fn toggle_stack_recording(&mut self, now_ms: i64) {
+        self.stack_recording = !self.stack_recording;
+        let msg = if self.stack_recording {
+            "Paste Stack: đang tự gom mục copy mới"
+        } else {
+            "Paste Stack: đã tắt tự gom"
+        };
+        self.set_toast(msg, now_ms);
+    }
+
+    pub fn push_selected_to_stack(&mut self, now_ms: i64) {
+        let Some(clip_id) = self.selected_clip().map(|c| c.id) else {
+            return;
+        };
+        if self.store.stack_push(clip_id).is_ok() {
+            let _ = self.refresh();
+            self.set_toast("Đã thêm vào Paste Stack", now_ms);
+        }
+    }
+
+    pub fn create_pinboard(&mut self, name: &str, color: &str) -> Result<Pinboard, StoreError> {
+        let pb = self.store.create_pinboard(name, color)?;
+        self.new_pinboard_draft.clear();
+        self.refresh()?;
+        Ok(pb)
+    }
+
+    pub fn delete_pinboard(&mut self, id: i64) -> Result<(), StoreError> {
+        self.store.delete_pinboard(id)?;
+        self.refresh()?;
+        Ok(())
+    }
+
+    pub fn toggle_pin(
+        &mut self,
+        clip_id: i64,
+        pinboard_id: i64,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let currently_pinned = self
+            .clips
+            .iter()
+            .find(|c| c.id == clip_id)
+            .is_some_and(|c| c.pinboard_ids.contains(&pinboard_id));
+        self.store
+            .set_clip_pinboard(clip_id, pinboard_id, !currently_pinned, now_ms)?;
+        self.refresh()?;
+        Ok(())
+    }
+
+    pub fn reorder_selected_stack(&mut self, delta: i32) {
+        if self.tab != QueryTab::Stack {
+            return;
+        }
+        let Some(pos) = self.selected_clip().and_then(|c| c.stack_position) else {
+            return;
+        };
+        if self.store.stack_reorder(pos, delta).is_ok() {
+            let _ = self.refresh();
+            self.move_selection(delta as isize);
+        }
+    }
+
+    pub fn clear_history_step(&mut self, now_ms: i64) {
+        if !self.confirm_clear_history {
+            self.confirm_clear_history = true;
+            return;
+        }
+        self.confirm_clear_history = false;
+        if let Ok(removed) = self.store.clear_unpinned_history() {
+            let _ = self.refresh();
+            self.set_toast(format!("Đã xóa {removed} mục chưa ghim"), now_ms);
+        }
+    }
+
+    pub fn delete_selected(&mut self, now_ms: i64) {
+        let Some(clip) = self.selected_clip().cloned() else {
+            return;
+        };
+        match self.tab {
+            QueryTab::Stack => {
+                if let Some(pos) = clip.stack_position {
+                    let _ = self.store.stack_pop_position(pos);
+                    let _ = self.refresh();
+                    self.set_toast("Đã bỏ khỏi Paste Stack", now_ms);
+                }
+            }
+            QueryTab::Pinboard(board_id) => {
+                let _ = self.store.set_clip_pinboard(clip.id, board_id, false, now_ms);
+                let _ = self.refresh();
+                self.set_toast("Đã bỏ ghim", now_ms);
+            }
+            QueryTab::History => {
+                let _ = self.store.delete_clip(clip.id);
+                let _ = self.refresh();
+                self.set_toast("Đã xóa clip", now_ms);
+            }
+        }
+    }
+}

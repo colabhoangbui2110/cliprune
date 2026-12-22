@@ -1,0 +1,248 @@
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use cliprune::classify::{ClipKind, sha256_hex};
+use cliprune::state::{ActionKey, AppState, BLUR_GRACE_MS, BridgeStatus, UiEffect};
+use cliprune::store::{LayoutKind, NewClip, QueryTab, Store};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cliprune-state-{prefix}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn new_text(text: &str, ts: i64) -> NewClip {
+    NewClip {
+        hash: sha256_hex(text.as_bytes()),
+        kind: ClipKind::Text,
+        text_content: Some(text.to_string()),
+        html_content: Some(format!("<p>{text}</p>")),
+        image_bytes: None,
+        image_width: None,
+        image_height: None,
+        source_app: Some("Editor".into()),
+        source_app_id: None,
+        preview_meta: String::new(),
+        copied_at: ts,
+    }
+}
+
+fn make_state(prefix: &str) -> (TempDir, AppState) {
+    let tmp = TempDir::new(prefix);
+    let store = Store::open(&tmp.0).unwrap();
+    let state = AppState::new(store, BridgeStatus::GnomeExtension, false).unwrap();
+    (tmp, state)
+}
+
+#[test]
+fn layout_a_c_and_b_arrow_navigation_clamps_bounds() {
+    let (_tmp, mut st) = make_state("nav");
+    st.on_ingest(new_text("one", 1), 1).unwrap();
+    st.on_ingest(new_text("two", 2), 2).unwrap();
+    st.on_ingest(new_text("three", 3), 3).unwrap();
+
+    // BottomStrip uses Left/Right
+    st.set_layout(LayoutKind::BottomStrip);
+    assert_eq!(st.selected_index, 0);
+    st.handle_key(ActionKey::Left, 10);
+    assert_eq!(st.selected_index, 0);
+    st.handle_key(ActionKey::Right, 11);
+    st.handle_key(ActionKey::Right, 12);
+    st.handle_key(ActionKey::Right, 13);
+    assert_eq!(st.selected_index, 2);
+
+    // Spotlight uses Up/Down
+    st.set_layout(LayoutKind::Spotlight);
+    st.handle_key(ActionKey::Up, 14);
+    assert_eq!(st.selected_index, 1);
+    st.handle_key(ActionKey::Down, 15);
+    assert_eq!(st.selected_index, 2);
+}
+
+#[test]
+fn stack_tab_enter_and_shift_enter_always_pop_fifo_head_and_alt_pops_slot() {
+    let (_tmp, mut st) = make_state("stack");
+    st.on_ingest(new_text("first", 1), 1).unwrap();
+    st.on_ingest(new_text("second", 2), 2).unwrap();
+    st.on_ingest(new_text("third", 3), 3).unwrap();
+    let first_id = st.clips.iter().find(|c| c.text_content.as_deref() == Some("first")).unwrap().id;
+    let second_id = st.clips.iter().find(|c| c.text_content.as_deref() == Some("second")).unwrap().id;
+    let third_id = st.clips.iter().find(|c| c.text_content.as_deref() == Some("third")).unwrap().id;
+    st.store.stack_push(first_id).unwrap();
+    st.store.stack_push(second_id).unwrap();
+    st.store.stack_push(third_id).unwrap();
+    st.set_tab(QueryTab::Stack);
+    st.selected_index = 2; // Highlight "third", Enter MUST still pop "first".
+
+    let fx = st.handle_key(ActionKey::Enter, 100);
+    assert!(matches!(
+        &fx[0],
+        UiEffect::CopyAndHide { clip, plain_text: false, pop_stack_pos: Some(_) }
+            if clip.text_content.as_deref() == Some("first")
+    ));
+
+    st.selected_index = 1;
+    let fx2 = st.handle_key(ActionKey::ShiftEnter, 101);
+    assert!(matches!(
+        &fx2[0],
+        UiEffect::CopyAndHide { clip, plain_text: true, pop_stack_pos: Some(_) }
+            if clip.text_content.as_deref() == Some("second")
+    ));
+
+    // Alt+1 pops the remaining slot ("third")
+    let fx3 = st.handle_key(ActionKey::QuickSlot(1), 102);
+    assert!(matches!(
+        &fx3[0],
+        UiEffect::CopyAndHide { clip, plain_text: false, pop_stack_pos: Some(_) }
+            if clip.text_content.as_deref() == Some("third")
+    ));
+}
+
+#[test]
+fn ctrl_s_pushes_selected_and_ctrl_shift_s_toggles_recording_auto_push() {
+    let (_tmp, mut st) = make_state("stack-rec");
+    st.on_ingest(new_text("manual", 1), 1).unwrap();
+    st.handle_key(ActionKey::CtrlS, 10);
+    assert_eq!(st.store.stack_list().unwrap().len(), 1);
+
+    st.handle_key(ActionKey::CtrlShiftS, 11);
+    assert!(st.stack_recording);
+    st.on_ingest(new_text("auto-queued", 12), 12).unwrap();
+    let list = st.store.stack_list().unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[1].text_content.as_deref(), Some("auto-queued"));
+
+    // Paused ignores ingest completely
+    st.toggle_paused();
+    assert!(!st.on_ingest(new_text("ignored", 13), 13).unwrap());
+}
+
+#[test]
+fn shift_arrows_reorder_stack_and_delete_is_tab_aware() {
+    let (_tmp, mut st) = make_state("del");
+    st.on_ingest(new_text("alpha", 1), 1).unwrap();
+    st.on_ingest(new_text("beta", 2), 2).unwrap();
+    let alpha_id = st.clips.iter().find(|c| c.text_content.as_deref() == Some("alpha")).unwrap().id;
+    let beta_id = st.clips.iter().find(|c| c.text_content.as_deref() == Some("beta")).unwrap().id;
+    let board_id = st.pinboards[0].id;
+    st.toggle_pin(alpha_id, board_id, 5).unwrap();
+    st.store.stack_push(alpha_id).unwrap();
+    st.store.stack_push(beta_id).unwrap();
+
+    // Stack tab reorder & delete removes slot only
+    st.set_tab(QueryTab::Stack);
+    st.selected_index = 1;
+    st.handle_key(ActionKey::ShiftLeft, 10);
+    assert_eq!(st.clips[0].text_content.as_deref(), Some("beta"));
+    st.selected_index = 0;
+    st.handle_key(ActionKey::Delete, 11);
+    assert_eq!(st.store.stack_list().unwrap().len(), 1);
+    assert_eq!(st.store.counts().unwrap().0, 2); // Both clips still exist in History!
+
+    // Pinboard tab delete only unpins
+    st.set_tab(QueryTab::Pinboard(board_id));
+    st.handle_key(ActionKey::Delete, 12);
+    assert!(st.clips.is_empty());
+    assert_eq!(st.store.counts().unwrap().0, 2);
+
+    // History tab delete actually deletes the clip
+    st.set_tab(QueryTab::History);
+    st.handle_key(ActionKey::Delete, 13);
+    assert_eq!(st.store.counts().unwrap().0, 1);
+}
+
+#[test]
+fn space_toggles_quick_look_only_when_search_unfocused_or_empty_ctrl_space_always() {
+    let (_tmp, mut st) = make_state("ql");
+    st.set_layout(LayoutKind::FloatingDock);
+    st.search = "abc".into();
+    st.search_focused = true;
+
+    st.handle_key(ActionKey::Space, 10);
+    assert!(!st.quick_look);
+
+    let fx = st.handle_key(ActionKey::CtrlSpace, 11);
+    assert!(st.quick_look);
+    assert!(fx.iter().any(|e| matches!(e, UiEffect::SyncPlacement { quick_look: true, .. })));
+
+    st.search.clear();
+    st.handle_key(ActionKey::Space, 12);
+    assert!(!st.quick_look);
+}
+
+#[test]
+fn esc_unwinds_pin_picker_then_settings_then_quick_look_then_search_then_hide() {
+    let (_tmp, mut st) = make_state("esc");
+    st.pin_picker_open = true;
+    st.settings_open = true;
+    st.quick_look = true;
+    st.search = "query".into();
+
+    assert!(st.handle_key(ActionKey::Escape, 1).is_empty());
+    assert!(!st.pin_picker_open && st.settings_open);
+
+    assert!(st.handle_key(ActionKey::Escape, 2).is_empty());
+    assert!(!st.settings_open && st.quick_look);
+
+    let _ = st.handle_key(ActionKey::Escape, 3);
+    assert!(!st.quick_look && !st.search.is_empty());
+
+    assert!(st.handle_key(ActionKey::Escape, 4).is_empty());
+    assert!(st.search.is_empty());
+
+    let fx = st.handle_key(ActionKey::Escape, 5);
+    assert!(fx.iter().any(|e| matches!(e, UiEffect::HidePanel)));
+}
+
+#[test]
+fn blur_respects_250ms_grace_and_open_modals() {
+    let (_tmp, mut st) = make_state("blur");
+    st.on_show(1000, None);
+    assert!(st.handle_blur(1000 + BLUR_GRACE_MS - 1).is_empty());
+
+    st.settings_open = true;
+    assert!(st.handle_blur(1000 + BLUR_GRACE_MS + 500).is_empty());
+
+    st.settings_open = false;
+    st.pin_picker_open = true;
+    assert!(st.handle_blur(1000 + BLUR_GRACE_MS + 500).is_empty());
+
+    st.pin_picker_open = false;
+    let fx = st.handle_blur(1000 + BLUR_GRACE_MS + 1);
+    assert!(fx.iter().any(|e| matches!(e, UiEffect::HidePanel)));
+}
+
+#[test]
+fn two_step_clear_history_preserves_pinboards() {
+    let (_tmp, mut st) = make_state("clear");
+    st.on_ingest(new_text("pinned", 1), 1).unwrap();
+    st.on_ingest(new_text("temp", 2), 2).unwrap();
+    let pinned_id = st.clips.iter().find(|c| c.text_content.as_deref() == Some("pinned")).unwrap().id;
+    let board_id = st.pinboards[0].id;
+    st.toggle_pin(pinned_id, board_id, 5).unwrap();
+
+    st.clear_history_step(10);
+    assert!(st.confirm_clear_history);
+    assert_eq!(st.store.counts().unwrap().0, 2);
+
+    st.clear_history_step(11);
+    assert!(!st.confirm_clear_history);
+    assert_eq!(st.store.counts().unwrap().0, 1);
+}
