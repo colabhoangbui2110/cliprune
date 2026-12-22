@@ -1,0 +1,1716 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fs;
+use std::sync::Arc;
+
+use rune::tok::{self, TextStyle, motion, radius};
+use rune::{
+    Color, Cx, El, Image, ImageCache, Key, KeyEvent, ScrollSpec, SurfaceFit, TextEdit, Tx, col,
+    el, row, text, text_input,
+};
+
+use crate::classify::{
+    ClipKind, format_bytes, parse_color_rgba, parse_file_uris, sha256_hex, truncate_chars,
+};
+use crate::state::{ActionKey, AppState, UiEffect};
+use crate::store::{AutoPasteMode, Clip, LayoutKind, NewClip, QueryTab, ThemeMode};
+
+const PINBOARD_COLORS: [&str; 6] = [
+    "#8b5cf6", "#10b981", "#3b82f6", "#f97316", "#ec4899", "#eab308",
+];
+
+const MAX_HISTORY_CHOICES: [usize; 4] = [100, 500, 1000, 5000];
+
+pub struct UiModel {
+    pub app: AppState,
+    pub search_edit: TextEdit,
+    pub pinboard_edit: TextEdit,
+    pub new_pinboard_color: String,
+    pub image_cache: Option<ImageCache>,
+    pub images: RefCell<HashMap<String, Image>>,
+    pub effect_sink: Option<Arc<dyn Fn(UiEffect) + Send + Sync>>,
+    pub copy_sink: Option<Arc<dyn Fn(&Clip, bool, &mut Tx) + Send + Sync>>,
+    pub shortcut_cmd: String,
+    pub last_error: Option<String>,
+    pub ydotool_status: String,
+}
+
+impl UiModel {
+    pub fn new(app: AppState, shortcut_cmd: String) -> Self {
+        let ydotool_status = if app.ydotool_ok {
+            "Installed".to_string()
+        } else {
+            "Not installed".to_string()
+        };
+        let search_edit = TextEdit::new(&app.search);
+        let pinboard_edit = TextEdit::new("");
+        Self {
+            app,
+            search_edit,
+            pinboard_edit,
+            new_pinboard_color: PINBOARD_COLORS[0].to_string(),
+            image_cache: None,
+            images: RefCell::new(HashMap::new()),
+            effect_sink: None,
+            copy_sink: None,
+            shortcut_cmd,
+            last_error: None,
+            ydotool_status,
+        }
+    }
+
+    pub fn sync_search_edit(&mut self) {
+        if self.search_edit.text != self.app.search {
+            self.search_edit.replace_text(&self.app.search);
+        }
+    }
+
+    pub fn emit_effects(&mut self, effects: Vec<UiEffect>, tx: &mut Tx) {
+        for effect in effects {
+            if let UiEffect::CopyAndHide {
+                ref clip,
+                plain_text,
+                ..
+            } = effect
+                && let Some(ref copy_fn) = self.copy_sink
+            {
+                copy_fn(clip, plain_text, tx);
+            } else if let UiEffect::CopyText(ref value) = effect {
+                tx.copy(value.clone());
+            }
+            if let Some(ref sink) = self.effect_sink {
+                sink(effect);
+            }
+        }
+    }
+
+    pub fn load_image(&self, rel: &str) -> Option<Image> {
+        if let Some(img) = self.images.borrow().get(rel) {
+            return Some(img.clone());
+        }
+        let cache = self.image_cache.as_ref()?;
+        let path = self.app.store.images_dir().join(rel);
+        let bytes = fs::read(path).ok()?;
+        let img = cache.load_scaled(bytes, 180.0, 2.0);
+        self.images.borrow_mut().insert(rel.to_string(), img.clone());
+        Some(img)
+    }
+}
+
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Clone, Copy)]
+struct Palette {
+    dark: bool,
+    backdrop: Color,
+    surface: Color,
+    card: Color,
+    card_alt: Color,
+    border: Color,
+    border_strong: Color,
+    text: Color,
+    muted: Color,
+    accent: Color,
+    accent_soft: Color,
+    pill: Color,
+    pill_hover: Color,
+    danger: Color,
+    success: Color,
+    code_fg: Color,
+}
+
+fn palette(s: &UiModel, system_dark: bool) -> Palette {
+    let dark = match s.app.settings.theme {
+        ThemeMode::System => system_dark,
+        ThemeMode::Dark => true,
+        ThemeMode::Light => false,
+    };
+    let t = tok::theme(dark);
+    if dark {
+        Palette {
+            dark,
+            backdrop: rgba(0.055, 0.068, 0.098, 0.96),
+            surface: rgba(0.098, 0.114, 0.160, 0.98),
+            card: rgba(0.132, 0.153, 0.212, 1.0),
+            card_alt: rgba(0.105, 0.122, 0.172, 1.0),
+            border: rgba(1.0, 1.0, 1.0, 0.09),
+            border_strong: rgba(1.0, 1.0, 1.0, 0.18),
+            text: rgba(0.95, 0.96, 0.98, 1.0),
+            muted: rgba(0.58, 0.64, 0.74, 1.0),
+            accent: hex_or("#3b82f6", t.indicator),
+            accent_soft: rgba(0.23, 0.51, 0.96, 0.22),
+            pill: rgba(1.0, 1.0, 1.0, 0.065),
+            pill_hover: rgba(1.0, 1.0, 1.0, 0.12),
+            danger: hex_or("#ef4444", Color::WHITE),
+            success: hex_or("#10b981", Color::WHITE),
+            code_fg: hex_or("#c4b5fd", t.text),
+        }
+    } else {
+        Palette {
+            dark,
+            backdrop: rgba(0.925, 0.938, 0.965, 0.98),
+            surface: rgba(0.98, 0.985, 0.995, 0.99),
+            card: Color::WHITE,
+            card_alt: rgba(0.945, 0.955, 0.975, 1.0),
+            border: rgba(0.06, 0.09, 0.16, 0.09),
+            border_strong: rgba(0.06, 0.09, 0.16, 0.18),
+            text: rgba(0.06, 0.09, 0.16, 1.0),
+            muted: rgba(0.39, 0.45, 0.55, 1.0),
+            accent: hex_or("#2563eb", t.indicator),
+            accent_soft: rgba(0.15, 0.39, 0.92, 0.12),
+            pill: rgba(0.06, 0.09, 0.16, 0.055),
+            pill_hover: rgba(0.06, 0.09, 0.16, 0.10),
+            danger: hex_or("#dc2626", Color::WHITE),
+            success: hex_or("#059669", Color::WHITE),
+            code_fg: hex_or("#5b21b6", t.text),
+        }
+    }
+}
+
+fn rgba(r: f32, g: f32, b: f32, a: f32) -> Color {
+    Color::srgba_u8(
+        (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (a.clamp(0.0, 1.0) * 255.0).round() as u8,
+    )
+}
+
+fn hex_or(s: &str, fallback: Color) -> Color {
+    rune::color::hex(s).unwrap_or(fallback)
+}
+
+fn kind_color(kind: ClipKind) -> Color {
+    match kind {
+        ClipKind::Code => hex_or("#7c3aed", Color::WHITE),
+        ClipKind::Link => hex_or("#059669", Color::WHITE),
+        ClipKind::Image => hex_or("#db2777", Color::WHITE),
+        ClipKind::Color => hex_or("#ea580c", Color::WHITE),
+        ClipKind::File => hex_or("#d97706", Color::WHITE),
+        ClipKind::Text => hex_or("#0284c7", Color::WHITE),
+    }
+}
+
+fn relative_time(copied_at_ms: i64, now: i64) -> String {
+    let diff = (now - copied_at_ms).max(0) / 1000;
+    if diff < 60 {
+        "vừa xong".to_string()
+    } else if diff < 3600 {
+        format!("{}p trước", diff / 60)
+    } else if diff < 86_400 {
+        format!("{}g trước", diff / 3600)
+    } else {
+        format!("{}n trước", diff / 86_400)
+    }
+}
+
+fn card_body_preview(s: &UiModel, clip: &Clip, p: Palette, compact: bool) -> El {
+    let body_font = TextStyle::new(if compact { 10.5 } else { 11.5 }, 400.0).lh(1.38);
+    let mono_font = TextStyle::new(if compact { 9.5 } else { 10.5 }, 400.0)
+        .mono()
+        .lh(1.35);
+
+    match clip.kind {
+        ClipKind::Color => {
+            let raw = clip.text_content.as_deref().unwrap_or("#000000").trim();
+            let swatch = parse_color_rgba(raw)
+                .map(|[r, g, b, a]| {
+                    rgba(
+                        r as f32 / 255.0,
+                        g as f32 / 255.0,
+                        b as f32 / 255.0,
+                        a as f32 / 255.0,
+                    )
+                })
+                .unwrap_or_else(|| kind_color(ClipKind::Color));
+            col()
+                .w_full()
+                .grow(1.0)
+                .gap(6.0)
+                .child(
+                    el().w_full()
+                        .h(if compact { 44.0 } else { 62.0 })
+                        .radius(radius::SM)
+                        .fill(swatch)
+                        .border(1.0, p.border_strong),
+                )
+                .child(text(raw).font(mono_font).color(p.text))
+        }
+        ClipKind::Image => {
+            let img_opt = clip.image_path.as_deref().and_then(|rel| s.load_image(rel));
+            let mut box_el = el()
+                .w_full()
+                .h(if compact { 62.0 } else { 88.0 })
+                .radius(radius::SM)
+                .clip_rounded(radius::SM)
+                .fill(p.card_alt)
+                .border(1.0, p.border)
+                .center();
+            if let Some(img) = img_opt {
+                box_el = box_el.pixels_fit(img.pixels(), SurfaceFit::Fit);
+            } else {
+                box_el = box_el.child(
+                    text(format_bytes(clip.byte_size))
+                        .font(TextStyle::new(11.0, 600.0))
+                        .color(p.muted),
+                );
+            }
+            col().w_full().grow(1.0).child(box_el)
+        }
+        ClipKind::File => {
+            let names = parse_file_uris(clip.text_content.as_deref().unwrap_or(""));
+            let lines: Vec<El> = names
+                .iter()
+                .take(if compact { 2 } else { 3 })
+                .map(|n| {
+                    text(format!("📄 {}", truncate_chars(n, 24)))
+                        .font(body_font)
+                        .color(p.text)
+                })
+                .collect();
+            col().w_full().grow(1.0).gap(3.0).children(lines)
+        }
+        ClipKind::Link => {
+            let url = clip.text_content.as_deref().unwrap_or("");
+            col()
+                .w_full()
+                .grow(1.0)
+                .gap(4.0)
+                .child(
+                    text(truncate_chars(&clip.preview_meta, 26))
+                        .font(TextStyle::new(12.0, 600.0))
+                        .color(kind_color(ClipKind::Link)),
+                )
+                .child(
+                    text(truncate_chars(url, if compact { 58 } else { 96 }))
+                        .font(body_font)
+                        .wrap()
+                        .color(p.muted),
+                )
+        }
+        ClipKind::Code => {
+            let raw = clip.text_content.as_deref().unwrap_or("");
+            let limit = if compact { 82 } else { 145 };
+            text(truncate_chars(raw, limit))
+                .font(mono_font)
+                .wrap()
+                .color(p.code_fg)
+                .grow(1.0)
+        }
+        ClipKind::Text => {
+            let raw = clip.text_content.as_deref().unwrap_or("");
+            let limit = if compact { 76 } else { 130 };
+            text(truncate_chars(raw, limit))
+                .font(body_font)
+                .wrap()
+                .color(p.text)
+                .grow(1.0)
+        }
+    }
+}
+
+fn pill_button(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    active: bool,
+    accent: Color,
+    p: Palette,
+) -> El {
+    let label_str = label.into();
+    row()
+        .key(key.into())
+        .role("button")
+        .label(label_str.clone())
+        .h(26.0)
+        .px(10.0)
+        .center()
+        .radius(999.0)
+        .fill(if active { accent } else { p.pill })
+        .hover_fill(if active { accent } else { p.pill_hover })
+        .border(1.0, if active { accent } else { p.border })
+        .motion(motion::SNAPPY)
+        .child(
+            text(label_str)
+                .font(TextStyle::new(11.5, if active { 600.0 } else { 500.0 }))
+                .color(if active { Color::WHITE } else { p.text }),
+        )
+}
+
+fn action_btn(key: impl Into<String>, label: &'static str, p: Palette, danger: bool) -> El {
+    row()
+        .key(key.into())
+        .role("button")
+        .label(label)
+        .h(26.0)
+        .px(10.0)
+        .center()
+        .radius(radius::SM)
+        .fill(if danger {
+            rgba(0.94, 0.27, 0.27, 0.16)
+        } else {
+            p.pill
+        })
+        .hover_fill(if danger {
+            rgba(0.94, 0.27, 0.27, 0.28)
+        } else {
+            p.pill_hover
+        })
+        .border(
+            1.0,
+            if danger {
+                rgba(0.94, 0.27, 0.27, 0.35)
+            } else {
+                p.border
+            },
+        )
+        .child(
+            text(label)
+                .font(TextStyle::new(11.0, 500.0))
+                .color(if danger { p.danger } else { p.text }),
+        )
+}
+
+fn search_bar(s: &UiModel, p: Palette, width: Option<f32>) -> El {
+    let mut box_el = row()
+        .h(30.0)
+        .px(10.0)
+        .gap(6.0)
+        .center_y()
+        .radius(radius::MD)
+        .fill(p.card_alt)
+        .border(1.0, p.border_strong)
+        .child(text("⌕").font(TextStyle::new(12.0, 600.0)).color(p.muted))
+        .child(
+            text_input(&s.search_edit, TextStyle::new(12.0, 400.0))
+                .key("search-input")
+                .label("Search clipboard history")
+                .placeholder("Tìm lịch sử, app nguồn...", p.muted)
+                .color(p.text)
+                .grow(1.0)
+                .on_edit(|m: &mut UiModel| &mut m.search_edit)
+                .on_input_change(|m: &mut UiModel, _| {
+                    let q = m.search_edit.text.clone();
+                    m.app.set_search(q);
+                    m.app.search_focused = true;
+                }),
+        );
+    if !s.app.search.is_empty() {
+        box_el = box_el.child(
+            el().key("search-clear")
+                .role("button")
+                .label("Clear search")
+                .px(4.0)
+                .child(text("×").font(TextStyle::new(13.0, 600.0)).color(p.muted))
+                .on_press(|m: &mut UiModel| {
+                    m.app.set_search(String::new());
+                    m.sync_search_edit();
+                }),
+        );
+    }
+    match width {
+        Some(w) => box_el.w(w),
+        None => box_el.grow(1.0),
+    }
+}
+
+fn top_toolbar(s: &UiModel, p: Palette, compact: bool) -> El {
+    let mut tabs = row().gap(5.0).center_y().child(
+        pill_button(
+            "tab-history",
+            "History",
+            s.app.tab == QueryTab::History,
+            p.accent,
+            p,
+        )
+        .on_press(|m: &mut UiModel| m.app.set_tab(QueryTab::History)),
+    );
+
+    let max_tabs = if compact { 3 } else { 6 };
+    for pb in s.app.pinboards.iter().take(max_tabs) {
+        let id = pb.id;
+        let active = s.app.tab == QueryTab::Pinboard(id);
+        let accent = hex_or(&pb.color, p.accent);
+        tabs = tabs.child(
+            pill_button(
+                format!("tab-pinboard-{id}"),
+                pb.name.clone(),
+                active,
+                accent,
+                p,
+            )
+            .on_press(move |m: &mut UiModel| m.app.set_tab(QueryTab::Pinboard(id))),
+        );
+    }
+
+    let stack_label = if s.app.stack_recording {
+        format!("● Stack ({})", s.app.counts.2)
+    } else {
+        format!("Stack ({})", s.app.counts.2)
+    };
+    let stack_accent = if s.app.stack_recording {
+        p.danger
+    } else {
+        hex_or("#6366f1", p.accent)
+    };
+
+    let right_controls = row()
+        .gap(5.0)
+        .center_y()
+        .child(
+            pill_button(
+                "tab-stack",
+                stack_label,
+                s.app.tab == QueryTab::Stack,
+                stack_accent,
+                p,
+            )
+            .on_press(|m: &mut UiModel| m.app.set_tab(QueryTab::Stack)),
+        )
+        .child(
+            pill_button(
+                "pause-btn",
+                if s.app.settings.paused {
+                    "Paused"
+                } else {
+                    "Live"
+                },
+                s.app.settings.paused,
+                p.danger,
+                p,
+            )
+            .on_press(|m: &mut UiModel, tx: &mut Tx| {
+                let fx = m.app.toggle_paused();
+                m.emit_effects(fx, tx);
+            }),
+        )
+        .child(
+            row()
+                .key("settings-btn")
+                .role("button")
+                .label("Settings")
+                .size(26.0, 26.0)
+                .center()
+                .radius(999.0)
+                .fill(if s.app.settings_open {
+                    p.accent
+                } else {
+                    p.pill
+                })
+                .hover_fill(if s.app.settings_open {
+                    p.accent
+                } else {
+                    p.pill_hover
+                })
+                .border(1.0, p.border)
+                .on_press(|m: &mut UiModel, tx: &mut Tx| {
+                    let fx = m.app.handle_key(ActionKey::OpenSettings, now_ms());
+                    m.emit_effects(fx, tx);
+                })
+                .child(
+                    text("⚙")
+                        .font(TextStyle::new(13.0, 500.0))
+                        .color(if s.app.settings_open {
+                            Color::WHITE
+                        } else {
+                            p.text
+                        }),
+                ),
+        );
+
+    row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .justify_between()
+        .child(search_bar(s, p, Some(if compact { 180.0 } else { 240.0 })))
+        .child(tabs)
+        .child(right_controls)
+}
+
+fn filter_chips(s: &UiModel, p: Palette) -> El {
+    let options: [(&str, &str, Option<ClipKind>); 7] = [
+        ("filter-all", "All", None),
+        ("filter-text", "Text", Some(ClipKind::Text)),
+        ("filter-code", "Code", Some(ClipKind::Code)),
+        ("filter-link", "Link", Some(ClipKind::Link)),
+        ("filter-color", "Color", Some(ClipKind::Color)),
+        ("filter-image", "Image", Some(ClipKind::Image)),
+        ("filter-file", "File", Some(ClipKind::File)),
+    ];
+    let mut r = row().gap(5.0).center_y();
+    for (key, label, kind) in options {
+        let active = s.app.type_filter == kind;
+        let accent = kind.map_or(p.accent, kind_color);
+        r = r.child(
+            pill_button(key, label, active, accent, p)
+                .on_press(move |m: &mut UiModel| m.app.set_type_filter(kind)),
+        );
+    }
+    r
+}
+
+fn clip_card(s: &UiModel, idx: usize, clip: &Clip, p: Palette, compact: bool, now: i64) -> El {
+    let selected = idx == s.app.selected_index;
+    let w = if compact { 196.0 } else { 222.0 };
+    let h = if compact { 148.0 } else { 182.0 };
+    let hc = kind_color(clip.kind);
+    let slot_badge = if idx < 9 {
+        format!("Alt+{}", idx + 1)
+    } else {
+        String::new()
+    };
+    let app_badge = clip
+        .source_app
+        .as_deref()
+        .map(|a| truncate_chars(a, 12))
+        .unwrap_or_default();
+    let header_title = if !app_badge.is_empty() {
+        format!("{} · {}", clip.kind.label(), app_badge)
+    } else {
+        clip.kind.label().to_string()
+    };
+
+    let stack_btn = el()
+        .key(format!("card-stack-{idx}"))
+        .role("button")
+        .label("Add to stack")
+        .px(5.0)
+        .py(1.0)
+        .radius(4.0)
+        .fill(p.pill)
+        .hover_fill(p.pill_hover)
+        .on_press(move |m: &mut UiModel| {
+            m.app.selected_index = idx;
+            m.app.push_selected_to_stack(now_ms());
+        })
+        .child(text("+Stack").font(TextStyle::new(9.5, 600.0)).color(p.muted));
+
+    let footer_left = if s.app.tab == QueryTab::Stack {
+        format!("#{} · {}", idx + 1, truncate_chars(&clip.preview_meta, 14))
+    } else {
+        relative_time(clip.copied_at, now)
+    };
+
+    let pin_dots = row().gap(3.0).center_y().children(
+        clip.pinboard_ids
+            .iter()
+            .take(3)
+            .filter_map(|pid| s.app.pinboards.iter().find(|pb| pb.id == *pid))
+            .map(|pb| {
+                el().size(6.0, 6.0)
+                    .radius(3.0)
+                    .fill(hex_or(&pb.color, p.accent))
+            }),
+    );
+
+    let header = row()
+        .w_full()
+        .h(if compact { 24.0 } else { 28.0 })
+        .px(9.0)
+        .justify_between()
+        .center_y()
+        .fill(hc)
+        .child(
+            text(header_title)
+                .font(TextStyle::new(if compact { 10.0 } else { 10.5 }, 600.0))
+                .color(Color::WHITE),
+        )
+        .child(
+            text(slot_badge)
+                .font(TextStyle::new(9.5, 500.0))
+                .color(rgba(1.0, 1.0, 1.0, 0.85)),
+        );
+
+    let body = col()
+        .w_full()
+        .grow(1.0)
+        .px(9.0)
+        .py(7.0)
+        .role("button")
+        .label(format!("Copy clip {}", idx + 1))
+        .on_press(move |m: &mut UiModel, tx: &mut Tx| {
+            let fx = m.app.copy_clip_at(idx, false, now_ms());
+            m.emit_effects(fx, tx);
+        })
+        .child(card_body_preview(s, clip, p, compact));
+
+    let footer = row()
+        .w_full()
+        .h(24.0)
+        .px(8.0)
+        .justify_between()
+        .center_y()
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
+        .child(
+            row()
+                .gap(5.0)
+                .center_y()
+                .child(pin_dots)
+                .child(text(footer_left).font(TextStyle::new(9.5, 400.0)).color(p.muted)),
+        )
+        .child(stack_btn);
+
+    col()
+        .key(format!("clip-card-{idx}"))
+        .size(w, h)
+        .radius(radius::LG)
+        .clip_rounded(radius::LG)
+        .fill(p.card)
+        .border(
+            if selected { 2.0 } else { 1.0 },
+            if selected { p.accent } else { p.border },
+        )
+        .motion(motion::SNAPPY)
+        .child(header)
+        .child(body)
+        .child(footer)
+}
+
+fn empty_state(s: &UiModel, p: Palette) -> El {
+    let msg = if !s.app.search.is_empty() {
+        "Không tìm thấy mục nào khớp từ khóa."
+    } else if s.app.tab == QueryTab::Stack {
+        "Paste Stack đang trống. Nhấn Ctrl+S trên thẻ hoặc bật Ctrl+Shift+S để tự gom."
+    } else {
+        "Chưa có mục clipboard nào. Copy nội dung bất kỳ để bắt đầu lưu."
+    };
+    col()
+        .key("empty-state")
+        .w_full()
+        .grow(1.0)
+        .center()
+        .gap(6.0)
+        .child(
+            text(msg)
+                .font(TextStyle::new(13.0, 500.0))
+                .color(p.muted),
+        )
+        .child(
+            text(s.app.bridge_status.label())
+                .font(TextStyle::new(11.0, 400.0))
+                .color(p.muted),
+        )
+}
+
+fn layout_bottom_strip(s: &UiModel, p: Palette, now: i64) -> El {
+    let strip_content = if s.app.clips.is_empty() {
+        empty_state(s, p)
+    } else {
+        row()
+            .key("strip-scroll")
+            .w_full()
+            .grow(1.0)
+            .gap(10.0)
+            .scroll_x()
+            .scroll_x_wheel(true)
+            .children(
+                s.app
+                    .clips
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| clip_card(s, i, c, p, false, now)),
+            )
+    };
+
+    col()
+        .key("layout-bottom-strip")
+        .w_full()
+        .h_full()
+        .fill(p.surface)
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.border_strong)
+        .px(14.0)
+        .py(10.0)
+        .gap(10.0)
+        .child(top_toolbar(s, p, false))
+        .child(strip_content)
+}
+
+fn preview_pane(s: &UiModel, p: Palette, now: i64) -> El {
+    let Some(clip) = s.app.selected_clip() else {
+        return col()
+            .grow(1.0)
+            .h_full()
+            .center()
+            .fill(p.card_alt)
+            .child(text("Chọn một mục để xem trước").color(p.muted));
+    };
+
+    let idx = s.app.selected_index;
+    let hc = kind_color(clip.kind);
+    let full_body: El = match clip.kind {
+        ClipKind::Image => {
+            let mut box_el = el()
+                .w_full()
+                .grow(1.0)
+                .radius(radius::MD)
+                .clip_rounded(radius::MD)
+                .fill(p.card)
+                .border(1.0, p.border)
+                .center();
+            if let Some(img) = clip.image_path.as_deref().and_then(|r| s.load_image(r)) {
+                box_el = box_el.pixels_fit(img.pixels(), SurfaceFit::Fit);
+            } else {
+                box_el = box_el.child(text(&clip.preview_meta).color(p.muted));
+            }
+            box_el
+        }
+        ClipKind::Color => {
+            let raw = clip.text_content.as_deref().unwrap_or("");
+            let swatch = parse_color_rgba(raw)
+                .map(|[r, g, b, a]| {
+                    rgba(
+                        r as f32 / 255.0,
+                        g as f32 / 255.0,
+                        b as f32 / 255.0,
+                        a as f32 / 255.0,
+                    )
+                })
+                .unwrap_or(hc);
+            col()
+                .grow(1.0)
+                .gap(12.0)
+                .child(
+                    el().w_full()
+                        .h(120.0)
+                        .radius(radius::MD)
+                        .fill(swatch)
+                        .border(1.0, p.border_strong),
+                )
+                .child(text(raw).font(TextStyle::new(16.0, 600.0).mono()).color(p.text))
+        }
+        ClipKind::Code => col()
+            .grow(1.0)
+            .w_full()
+            .scroll(ScrollSpec::default())
+            .child(
+                text(clip.text_content.as_deref().unwrap_or(""))
+                    .font(TextStyle::new(11.5, 400.0).mono().lh(1.45))
+                    .wrap()
+                    .color(p.code_fg),
+            ),
+        _ => col()
+            .grow(1.0)
+            .w_full()
+            .scroll(ScrollSpec::default())
+            .child(
+                text(clip.text_content.as_deref().unwrap_or(""))
+                    .font(TextStyle::new(12.5, 400.0).lh(1.5))
+                    .wrap()
+                    .color(p.text),
+            ),
+    };
+
+    let meta_line = match clip.source_app.as_deref() {
+        Some(app) => format!(
+            "{} · {} · {}",
+            clip.kind.label(),
+            app,
+            relative_time(clip.copied_at, now)
+        ),
+        None => format!(
+            "{} · {}",
+            clip.kind.label(),
+            relative_time(clip.copied_at, now)
+        ),
+    };
+
+    let mut actions = row()
+        .gap(6.0)
+        .center_y()
+        .child(
+            action_btn("preview-copy", "Copy ↵", p, false).on_press(
+                move |m: &mut UiModel, tx: &mut Tx| {
+                    let fx = m.app.copy_clip_at(idx, false, now_ms());
+                    m.emit_effects(fx, tx);
+                },
+            ),
+        )
+        .child(
+            action_btn("preview-plain", "Plain", p, false).on_press(
+                move |m: &mut UiModel, tx: &mut Tx| {
+                    let fx = m.app.copy_clip_at(idx, true, now_ms());
+                    m.emit_effects(fx, tx);
+                },
+            ),
+        )
+        .child(
+            action_btn("preview-pin", "Pin", p, false).on_press(|m: &mut UiModel, tx: &mut Tx| {
+                let fx = m.app.handle_key(ActionKey::CtrlP, now_ms());
+                m.emit_effects(fx, tx);
+            }),
+        )
+        .child(
+            action_btn("preview-add-stack", "+Stack", p, false).on_press(|m: &mut UiModel| {
+                m.app.push_selected_to_stack(now_ms());
+            }),
+        );
+
+    if s.app.tab == QueryTab::Stack {
+        actions = actions
+            .child(
+                action_btn("stack-up", "▲", p, false)
+                    .on_press(|m: &mut UiModel| m.app.reorder_selected_stack(-1)),
+            )
+            .child(
+                action_btn("stack-down", "▼", p, false)
+                    .on_press(|m: &mut UiModel| m.app.reorder_selected_stack(1)),
+            );
+    }
+
+    actions = actions.child(
+        action_btn("preview-delete", "Del", p, true)
+            .on_press(|m: &mut UiModel| m.app.delete_selected(now_ms())),
+    );
+
+    col()
+        .grow(1.0)
+        .h_full()
+        .fill(p.card_alt)
+        .px(14.0)
+        .py(12.0)
+        .gap(10.0)
+        .child(
+            row()
+                .justify_between()
+                .center_y()
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(el().size(8.0, 8.0).radius(4.0).fill(hc))
+                        .child(text(meta_line).font(TextStyle::new(11.0, 600.0)).color(p.muted)),
+                )
+                .child(
+                    text(&clip.preview_meta)
+                        .font(TextStyle::new(10.5, 400.0))
+                        .color(p.muted),
+                ),
+        )
+        .child(full_body)
+        .child(actions)
+}
+
+fn layout_spotlight(s: &UiModel, p: Palette, now: i64) -> El {
+    let list_col = if s.app.clips.is_empty() {
+        empty_state(s, p)
+    } else {
+        col()
+            .key("spotlight-list")
+            .w_full()
+            .grow(1.0)
+            .gap(4.0)
+            .padding(8.0)
+            .scroll(ScrollSpec::default())
+            .children(s.app.clips.iter().enumerate().map(|(i, c)| {
+                let selected = i == s.app.selected_index;
+                let title = match c.kind {
+                    ClipKind::Image => c.preview_meta.clone(),
+                    _ => truncate_chars(
+                        &c.text_content
+                            .as_deref()
+                            .unwrap_or("")
+                            .replace('\n', " "),
+                        38,
+                    ),
+                };
+                row()
+                    .key(format!("sp-row-{i}"))
+                    .w_full()
+                    .h(38.0)
+                    .px(10.0)
+                    .gap(8.0)
+                    .center_y()
+                    .justify_between()
+                    .radius(radius::MD)
+                    .fill(if selected {
+                        p.accent_soft
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover_fill(if selected { p.accent_soft } else { p.pill })
+                    .border(
+                        1.0,
+                        if selected {
+                            p.accent
+                        } else {
+                            Color::TRANSPARENT
+                        },
+                    )
+                    .role("button")
+                    .label(title.clone())
+                    .on_press(move |m: &mut UiModel| {
+                        m.app.selected_index = i;
+                    })
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .center_y()
+                            .grow(1.0)
+                            .child(el().size(8.0, 8.0).radius(4.0).fill(kind_color(c.kind)))
+                            .child(
+                                text(title)
+                                    .font(TextStyle::new(
+                                        12.0,
+                                        if selected { 600.0 } else { 400.0 },
+                                    ))
+                                    .color(p.text),
+                            ),
+                    )
+                    .child(
+                        text(if s.app.tab == QueryTab::Stack {
+                            format!("#{}", i + 1)
+                        } else {
+                            c.source_app
+                                .as_deref()
+                                .map(|a| truncate_chars(a, 10))
+                                .unwrap_or_else(|| relative_time(c.copied_at, now))
+                        })
+                        .font(TextStyle::new(10.0, 400.0))
+                        .color(p.muted),
+                    )
+            }))
+    };
+
+    col()
+        .key("layout-spotlight")
+        .w_full()
+        .h_full()
+        .fill(p.surface)
+        .radius(radius::LG)
+        .clip_rounded(radius::LG)
+        .border(1.0, p.border_strong)
+        .child(
+            col()
+                .w_full()
+                .px(14.0)
+                .py(10.0)
+                .gap(8.0)
+                .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
+                .child(top_toolbar(s, p, true))
+                .child(filter_chips(s, p)),
+        )
+        .child(
+            row()
+                .w_full()
+                .grow(1.0)
+                .child(
+                    col()
+                        .w(390.0)
+                        .h_full()
+                        .border_sides([0.0, 1.0, 0.0, 0.0], p.border)
+                        .child(list_col),
+                )
+                .child(preview_pane(s, p, now)),
+        )
+}
+
+fn quick_look_drawer(s: &UiModel, p: Palette, now: i64) -> El {
+    let inner = preview_pane(s, p, now);
+    col()
+        .key("quick-look-drawer")
+        .w(660.0)
+        .h(220.0)
+        .radius(radius::LG)
+        .clip_rounded(radius::LG)
+        .border(1.0, p.accent)
+        .fill(p.surface)
+        .motion(motion::SNAPPY)
+        .child(inner)
+}
+
+fn layout_floating_dock(s: &UiModel, p: Palette, now: i64) -> El {
+    let cards = if s.app.clips.is_empty() {
+        empty_state(s, p)
+    } else {
+        row()
+            .key("dock-scroll")
+            .w_full()
+            .grow(1.0)
+            .gap(8.0)
+            .scroll_x()
+            .scroll_x_wheel(true)
+            .children(
+                s.app
+                    .clips
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| clip_card(s, i, c, p, true, now)),
+            )
+    };
+
+    let dock = col()
+        .w_full()
+        .h(224.0)
+        .px(12.0)
+        .py(10.0)
+        .gap(8.0)
+        .radius(18.0)
+        .clip_rounded(18.0)
+        .fill(p.surface)
+        .border(1.0, p.border_strong)
+        .child(top_toolbar(s, p, true))
+        .child(cards)
+        .child(
+            row()
+                .justify_between()
+                .center_y()
+                .child(
+                    text("Space: Quick Look · Enter: Copy · Shift+Enter: Plain · Ctrl+S: Stack")
+                        .font(TextStyle::new(10.0, 400.0))
+                        .color(p.muted),
+                )
+                .child(
+                    text(format!("{} mục", s.app.clips.len()))
+                        .font(TextStyle::new(10.0, 500.0))
+                        .color(p.muted),
+                ),
+        );
+
+    let mut root = col()
+        .key("layout-floating-dock")
+        .w_full()
+        .h_full()
+        .fill(Color::TRANSPARENT)
+        .px(16.0)
+        .py(12.0)
+        .gap(12.0)
+        .justify_end()
+        .items_center();
+    if s.app.quick_look {
+        root = root.child(quick_look_drawer(s, p, now));
+    }
+    root.child(dock)
+}
+
+fn settings_modal(s: &UiModel, p: Palette) -> El {
+    let layout_cards = row().gap(8.0).children(
+        [
+            (LayoutKind::BottomStrip, "Bottom Strip", "Paste macOS style"),
+            (LayoutKind::Spotlight, "Spotlight", "List + live preview"),
+            (
+                LayoutKind::FloatingDock,
+                "Floating Dock",
+                "Compact + Quick Look",
+            ),
+        ]
+        .into_iter()
+        .map(|(layout, title, desc)| {
+            let active = s.app.settings.layout == layout;
+            col()
+                .key(format!("pick-layout-{}", layout.as_str()))
+                .role("button")
+                .hit()
+                .label(title)
+                .grow(1.0)
+                .padding(10.0)
+                .gap(4.0)
+                .radius(radius::MD)
+                .fill(if active { p.accent_soft } else { p.card_alt })
+                .border(
+                    if active { 2.0 } else { 1.0 },
+                    if active { p.accent } else { p.border },
+                )
+                .on_press(move |m: &mut UiModel, tx: &mut Tx| {
+                    let fx = m.app.set_layout(layout);
+                    m.emit_effects(fx, tx);
+                })
+                .child(text(title).font(TextStyle::new(12.0, 600.0)).color(p.text))
+                .child(text(desc).font(TextStyle::new(10.5, 400.0)).color(p.muted))
+        }),
+    );
+
+    let theme_row = row().gap(6.0).children(
+        [ThemeMode::System, ThemeMode::Dark, ThemeMode::Light]
+            .into_iter()
+            .map(|mode| {
+                pill_button(
+                    format!("pick-theme-{}", mode.as_str()),
+                    mode.label(),
+                    s.app.settings.theme == mode,
+                    p.accent,
+                    p,
+                )
+                .on_press(move |m: &mut UiModel| m.app.set_theme(mode))
+            }),
+    );
+
+    let history_row = row().gap(6.0).children(MAX_HISTORY_CHOICES.into_iter().map(|n| {
+        pill_button(
+            format!("pick-max-{n}"),
+            n.to_string(),
+            s.app.settings.max_history == n,
+            p.accent,
+            p,
+        )
+        .on_press(move |m: &mut UiModel| m.app.set_max_history(n))
+    }));
+
+    let auto_paste_row = row()
+        .gap(6.0)
+        .center_y()
+        .child(
+            pill_button(
+                "autopaste-off",
+                "Off (Copy only)",
+                s.app.settings.auto_paste == AutoPasteMode::Off,
+                p.accent,
+                p,
+            )
+            .on_press(|m: &mut UiModel| m.app.set_auto_paste(AutoPasteMode::Off)),
+        )
+        .child(
+            pill_button(
+                "autopaste-ydotool",
+                format!("ydotool ({})", s.ydotool_status),
+                s.app.settings.auto_paste == AutoPasteMode::Ydotool,
+                p.accent,
+                p,
+            )
+            .on_press(|m: &mut UiModel| m.app.set_auto_paste(AutoPasteMode::Ydotool)),
+        );
+
+    let clear_label = if s.app.confirm_clear_history {
+        "Confirm clear unpinned?"
+    } else {
+        "Clear unpinned history"
+    };
+    let (total, pinned, stack_n) = s.app.counts;
+    let bridge_color = match s.app.bridge_status {
+        crate::state::BridgeStatus::Unavailable => p.danger,
+        _ => p.success,
+    };
+
+    let sheet = col()
+        .key("settings-modal")
+        .w(580.0)
+        .padding(18.0)
+        .gap(12.0)
+        .radius(16.0)
+        .fill(p.surface)
+        .border(1.0, p.border_strong)
+        .motion(motion::SNAPPY)
+        .child(
+            row()
+                .justify_between()
+                .center_y()
+                .child(
+                    text("Settings — ClipRune")
+                        .font(TextStyle::new(14.5, 600.0))
+                        .color(p.text),
+                )
+                .child(
+                    action_btn("settings-close", "Close", p, false).on_press(|m: &mut UiModel| {
+                        m.app.settings_open = false;
+                        m.app.confirm_clear_history = false;
+                    }),
+                ),
+        )
+        .child(
+            col()
+                .gap(5.0)
+                .child(text("Layout").font(TextStyle::new(11.0, 600.0)).color(p.muted))
+                .child(layout_cards),
+        )
+        .child(
+            row()
+                .justify_between()
+                .center_y()
+                .child(text("Theme").font(TextStyle::new(11.5, 600.0)).color(p.muted))
+                .child(theme_row),
+        )
+        .child(
+            row()
+                .justify_between()
+                .center_y()
+                .child(
+                    text("Max history (unpinned)")
+                        .font(TextStyle::new(11.5, 600.0))
+                        .color(p.muted),
+                )
+                .child(history_row),
+        )
+        .child(
+            row()
+                .justify_between()
+                .center_y()
+                .child(
+                    text("Auto-paste")
+                        .font(TextStyle::new(11.5, 600.0))
+                        .color(p.muted),
+                )
+                .child(auto_paste_row),
+        )
+        .child(
+            row()
+                .justify_between()
+                .center_y()
+                .child(
+                    text(format!("Bridge: {}", s.app.bridge_status.label()))
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(bridge_color),
+                )
+                .child(
+                    pill_button(
+                        "settings-pause-toggle",
+                        if s.app.settings.paused {
+                            "Resume recording"
+                        } else {
+                            "Pause recording"
+                        },
+                        s.app.settings.paused,
+                        p.danger,
+                        p,
+                    )
+                    .on_press(|m: &mut UiModel, tx: &mut Tx| {
+                        let fx = m.app.toggle_paused();
+                        m.emit_effects(fx, tx);
+                    }),
+                ),
+        )
+        .child(
+            row()
+                .justify_between()
+                .center_y()
+                .padding(8.0)
+                .radius(radius::MD)
+                .fill(p.card_alt)
+                .border(1.0, p.border)
+                .child(
+                    text(truncate_chars(&s.shortcut_cmd, 48))
+                        .font(TextStyle::new(10.5, 400.0).mono())
+                        .color(p.text),
+                )
+                .child(
+                    action_btn("copy-shortcut-btn", "Copy Shortcut", p, false).on_press(
+                        |m: &mut UiModel, tx: &mut Tx| {
+                            let cmd = m.shortcut_cmd.clone();
+                            m.app.set_toast("Đã copy lệnh shortcut", now_ms());
+                            m.emit_effects(vec![UiEffect::CopyText(cmd)], tx);
+                        },
+                    ),
+                ),
+        )
+        .child(
+            row()
+                .justify_between()
+                .center_y()
+                .child(
+                    text(format!("Lưu {total} mục · {pinned} pinned · {stack_n} in Stack"))
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(p.muted),
+                )
+                .child(
+                    action_btn("clear-history-btn", clear_label, p, true)
+                        .on_press(|m: &mut UiModel| m.app.clear_history_step(now_ms())),
+                ),
+        );
+
+    el().key("settings-backdrop")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .hit()
+        .fill(rgba(0.0, 0.0, 0.0, if p.dark { 0.56 } else { 0.30 }))
+        .center()
+        .child(sheet)
+}
+
+fn pin_picker_modal(s: &UiModel, p: Palette) -> El {
+    let selected_id = s.app.selected_clip().map(|c| c.id);
+    let current_pins = s
+        .app
+        .selected_clip()
+        .map(|c| c.pinboard_ids.clone())
+        .unwrap_or_default();
+
+    let board_rows = col().gap(5.0).children(s.app.pinboards.iter().map(|pb| {
+        let pb_id = pb.id;
+        let pinned = current_pins.contains(&pb_id);
+        let accent = hex_or(&pb.color, p.accent);
+        row()
+            .key(format!("pin-toggle-{pb_id}"))
+            .role("button")
+            .label(pb.name.clone())
+            .w_full()
+            .h(34.0)
+            .px(10.0)
+            .justify_between()
+            .center_y()
+            .radius(radius::MD)
+            .fill(if pinned { p.accent_soft } else { p.card_alt })
+            .border(1.0, if pinned { accent } else { p.border })
+            .on_press(move |m: &mut UiModel| {
+                if let Some(cid) = selected_id {
+                    let _ = m.app.toggle_pin(cid, pb_id, now_ms());
+                }
+            })
+            .child(
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(el().size(9.0, 9.0).radius(4.5).fill(accent))
+                    .child(text(&pb.name).font(TextStyle::new(12.0, 500.0)).color(p.text)),
+            )
+            .child(
+                text(if pinned { "Pinned" } else { "+ Pin" })
+                    .font(TextStyle::new(11.0, 600.0))
+                    .color(if pinned { accent } else { p.muted }),
+            )
+    }));
+
+    let color_swatches = row().gap(5.0).children(PINBOARD_COLORS.into_iter().map(|hex| {
+        let active = s.new_pinboard_color == hex;
+        el().key(format!("pb-color-{hex}"))
+            .size(18.0, 18.0)
+            .radius(9.0)
+            .fill(hex_or(hex, p.accent))
+            .border(
+                if active { 2.0 } else { 1.0 },
+                if active { Color::WHITE } else { p.border },
+            )
+            .on_press(move |m: &mut UiModel| {
+                m.new_pinboard_color = hex.to_string();
+            })
+    }));
+
+    let sheet = col()
+        .key("pin-picker-modal")
+        .w(360.0)
+        .padding(16.0)
+        .gap(10.0)
+        .radius(14.0)
+        .fill(p.surface)
+        .border(1.0, p.border_strong)
+        .motion(motion::SNAPPY)
+        .child(
+            row()
+                .justify_between()
+                .center_y()
+                .child(
+                    text("Ghim vào Pinboard")
+                        .font(TextStyle::new(13.5, 600.0))
+                        .color(p.text),
+                )
+                .child(
+                    action_btn("pin-picker-close", "Close", p, false)
+                        .on_press(|m: &mut UiModel| m.app.pin_picker_open = false),
+                ),
+        )
+        .child(board_rows)
+        .child(
+            col()
+                .gap(6.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
+                .pt(8.0)
+                .child(
+                    text("Tạo Pinboard mới")
+                        .font(TextStyle::new(11.0, 600.0))
+                        .color(p.muted),
+                )
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            text_input(&s.pinboard_edit, TextStyle::new(12.0, 400.0))
+                                .key("new-pinboard-input")
+                                .label("New pinboard name")
+                                .placeholder("Tên Pinboard...", p.muted)
+                                .color(p.text)
+                                .grow(1.0)
+                                .h(30.0)
+                                .px(8.0)
+                                .radius(radius::SM)
+                                .fill(p.card_alt)
+                                .border(1.0, p.border)
+                                .on_edit(|m: &mut UiModel| &mut m.pinboard_edit),
+                        )
+                        .child(
+                            action_btn("create-pinboard-btn", "Tạo", p, false).on_press(
+                                |m: &mut UiModel| {
+                                    let name = m.pinboard_edit.text.trim().to_string();
+                                    let color = m.new_pinboard_color.clone();
+                                    if !name.is_empty()
+                                        && m.app.create_pinboard(&name, &color).is_ok()
+                                    {
+                                        m.pinboard_edit.replace_text("");
+                                        m.app.set_toast(format!("Đã tạo '{name}'"), now_ms());
+                                    }
+                                },
+                            ),
+                        ),
+                )
+                .child(color_swatches),
+        );
+
+    el().key("pin-picker-backdrop")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .hit()
+        .fill(rgba(0.0, 0.0, 0.0, if p.dark { 0.56 } else { 0.30 }))
+        .center()
+        .child(sheet)
+}
+
+pub fn view(s: &UiModel, cx: &mut Cx<UiModel>) -> El {
+    let p = palette(s, cx.system_dark());
+    let now = now_ms();
+
+    let base = match s.app.settings.layout {
+        LayoutKind::BottomStrip => layout_bottom_strip(s, p, now),
+        LayoutKind::Spotlight => layout_spotlight(s, p, now),
+        LayoutKind::FloatingDock => layout_floating_dock(s, p, now),
+    };
+
+    let mut root = el()
+        .key("cliprune-root")
+        .w_full()
+        .h_full()
+        .focusable(true)
+        .fill(p.backdrop)
+        .on_key(handle_key_event)
+        .child(base);
+
+    if s.app.quick_look && s.app.settings.layout == LayoutKind::BottomStrip {
+        root = root.child(
+            el().key("quick-look-backdrop")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .hit()
+                .fill(rgba(0.0, 0.0, 0.0, 0.48))
+                .center()
+                .child(quick_look_drawer(s, p, now)),
+        );
+    }
+
+    if s.app.pin_picker_open {
+        root = root.child(pin_picker_modal(s, p));
+    } else if s.app.settings_open {
+        root = root.child(settings_modal(s, p));
+    }
+
+    if let Some((msg, expires)) = s.app.toast.as_ref()
+        && *expires >= now
+    {
+        root = root.child(
+            row()
+                .key("toast")
+                .pin(None, Some(16.0), Some(14.0), None)
+                .px(12.0)
+                .py(7.0)
+                .radius(999.0)
+                .fill(p.accent)
+                .child(text(msg).font(TextStyle::new(11.5, 600.0)).color(Color::WHITE)),
+        );
+    }
+
+    root
+}
+
+pub fn handle_key_event(s: &mut UiModel, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let now = now_ms();
+    let action = match &ev.key {
+        Key::Left if ev.mods.shift => Some(ActionKey::ShiftLeft),
+        Key::Right if ev.mods.shift => Some(ActionKey::ShiftRight),
+        Key::Up if ev.mods.shift => Some(ActionKey::ShiftUp),
+        Key::Down if ev.mods.shift => Some(ActionKey::ShiftDown),
+        Key::Left => Some(ActionKey::Left),
+        Key::Right => Some(ActionKey::Right),
+        Key::Up => Some(ActionKey::Up),
+        Key::Down => Some(ActionKey::Down),
+        Key::Enter if ev.mods.shift => Some(ActionKey::ShiftEnter),
+        Key::Enter => Some(ActionKey::Enter),
+        Key::Escape => Some(ActionKey::Escape),
+        Key::Tab if ev.mods.shift => Some(ActionKey::ShiftTab),
+        Key::Tab => Some(ActionKey::Tab),
+        Key::Delete => Some(ActionKey::Delete),
+        Key::Command(' ') => Some(ActionKey::CtrlSpace),
+        Key::Command('p') => Some(ActionKey::CtrlP),
+        Key::Command('s') if ev.mods.shift => Some(ActionKey::CtrlShiftS),
+        Key::Command('s') => Some(ActionKey::CtrlS),
+        Key::Command('k') | Key::Command(',') => Some(ActionKey::OpenSettings),
+        Key::Command('f') => Some(ActionKey::FocusSearch),
+        Key::Text(t) if t == " " && ev.mods.cmd => Some(ActionKey::CtrlSpace),
+        Key::Text(t) if t == " " && !s.app.settings_open && !s.app.pin_picker_open => {
+            Some(ActionKey::Space)
+        }
+        Key::Text(t) if t == "/" && !s.app.search_focused && !s.app.settings_open => {
+            Some(ActionKey::FocusSearch)
+        }
+        Key::Text(t)
+            if ev.mods.alt
+                && !ev.mods.cmd
+                && t.len() == 1
+                && t.as_bytes()[0].is_ascii_digit()
+                && t != "0" =>
+        {
+            let slot = (t.as_bytes()[0] - b'0') as usize;
+            Some(ActionKey::QuickSlot(slot))
+        }
+        _ => None,
+    };
+
+    let Some(key) = action else {
+        return false;
+    };
+    let fx = s.app.handle_key(key, now);
+    s.sync_search_edit();
+    s.emit_effects(fx, tx);
+    true
+}
+
+pub fn seed_demo_data(s: &mut UiModel) {
+    let now = now_ms();
+    let samples = vec![
+        NewClip {
+            hash: sha256_hex(b"fn toggle_panel"),
+            kind: ClipKind::Code,
+            text_content: Some("pub fn toggle_panel(state: &mut AppState) {\n    if state.visible { state.on_hide(); }\n    else { state.on_show(now_ms(), None); }\n}".into()),
+            html_content: None,
+            image_bytes: None,
+            image_width: None,
+            image_height: None,
+            source_app: Some("VS Code".into()),
+            source_app_id: Some("code.desktop".into()),
+            preview_meta: "4 dòng".into(),
+            copied_at: now - 30_000,
+        },
+        NewClip {
+            hash: sha256_hex(b"https://github.com/anomalyco/rune"),
+            kind: ClipKind::Link,
+            text_content: Some("https://github.com/anomalyco/rune".into()),
+            html_content: Some("<a href=\"https://github.com/anomalyco/rune\">anomalyco/rune</a>".into()),
+            image_bytes: None,
+            image_width: None,
+            image_height: None,
+            source_app: Some("Firefox".into()),
+            source_app_id: Some("firefox.desktop".into()),
+            preview_meta: "github.com".into(),
+            copied_at: now - 120_000,
+        },
+        NewClip {
+            hash: sha256_hex(b"#F97316"),
+            kind: ClipKind::Color,
+            text_content: Some("#F97316".into()),
+            html_content: None,
+            image_bytes: None,
+            image_width: None,
+            image_height: None,
+            source_app: Some("Figma".into()),
+            source_app_id: None,
+            preview_meta: "#F97316".into(),
+            copied_at: now - 300_000,
+        },
+        NewClip {
+            hash: sha256_hex(b"file:///home/user/B%C3%A1o%20c%C3%A1o.pdf"),
+            kind: ClipKind::File,
+            text_content: Some("file:///home/user/B%C3%A1o%20c%C3%A1o.pdf\nfile:///home/user/notes.md".into()),
+            html_content: None,
+            image_bytes: None,
+            image_width: None,
+            image_height: None,
+            source_app: Some("Files".into()),
+            source_app_id: None,
+            preview_meta: "2 files · Báo cáo.pdf".into(),
+            copied_at: now - 600_000,
+        },
+        NewClip {
+            hash: sha256_hex(b"Ghi chu tieng Viet"),
+            kind: ClipKind::Text,
+            text_content: Some("Ghi chú họp chiều nay ở Đà Nẵng: chốt bản ClipRune mượt như Paste cho Linux.".into()),
+            html_content: None,
+            image_bytes: None,
+            image_width: None,
+            image_height: None,
+            source_app: Some("Slack".into()),
+            source_app_id: None,
+            preview_meta: "75 ký tự".into(),
+            copied_at: now - 900_000,
+        },
+    ];
+    for clip in samples {
+        let _ = s.app.on_ingest(clip, now);
+    }
+    if s.app.clips.len() >= 2 {
+        let _ = s.app.store.stack_push(s.app.clips[0].id);
+        let _ = s.app.store.stack_push(s.app.clips[1].id);
+        if let Some(code_board) = s.app.pinboards.first().map(|p| p.id) {
+            let _ = s.app.toggle_pin(s.app.clips[0].id, code_board, now);
+        }
+    }
+    let _ = s.app.refresh();
+}
+
+fn scene_layout_a_dark(s: &mut UiModel) {
+    seed_demo_data(s);
+    s.app.set_layout(LayoutKind::BottomStrip);
+    s.app.set_theme(ThemeMode::Dark);
+}
+
+fn scene_layout_a_light(s: &mut UiModel) {
+    seed_demo_data(s);
+    s.app.set_layout(LayoutKind::BottomStrip);
+    s.app.set_theme(ThemeMode::Light);
+}
+
+fn scene_layout_b_dark(s: &mut UiModel) {
+    seed_demo_data(s);
+    s.app.set_layout(LayoutKind::Spotlight);
+    s.app.set_theme(ThemeMode::Dark);
+}
+
+fn scene_layout_c_dock(s: &mut UiModel) {
+    seed_demo_data(s);
+    s.app.set_layout(LayoutKind::FloatingDock);
+    s.app.set_theme(ThemeMode::Dark);
+    s.app.quick_look = false;
+}
+
+fn scene_layout_c_quicklook(s: &mut UiModel) {
+    seed_demo_data(s);
+    s.app.set_layout(LayoutKind::FloatingDock);
+    s.app.set_theme(ThemeMode::Dark);
+    s.app.quick_look = true;
+}
+
+fn scene_settings(s: &mut UiModel) {
+    seed_demo_data(s);
+    s.app.set_layout(LayoutKind::Spotlight);
+    s.app.set_theme(ThemeMode::Dark);
+    s.app.settings_open = true;
+}
+
+fn scene_pin_picker(s: &mut UiModel) {
+    seed_demo_data(s);
+    s.app.set_layout(LayoutKind::BottomStrip);
+    s.app.set_theme(ThemeMode::Dark);
+    s.app.pin_picker_open = true;
+}
+
+fn scene_stack(s: &mut UiModel) {
+    seed_demo_data(s);
+    s.app.set_layout(LayoutKind::BottomStrip);
+    s.app.set_theme(ThemeMode::Dark);
+    s.app.stack_recording = true;
+    s.app.set_tab(QueryTab::Stack);
+}
+
+fn scene_empty(s: &mut UiModel) {
+    s.app.set_layout(LayoutKind::BottomStrip);
+    s.app.set_theme(ThemeMode::Dark);
+}
+
+pub fn build_demo_scenes() -> &'static [(&'static str, fn(&mut UiModel))] {
+    &[
+        ("layout-a-dark", scene_layout_a_dark),
+        ("layout-a-light", scene_layout_a_light),
+        ("layout-b-dark", scene_layout_b_dark),
+        ("layout-c-dock", scene_layout_c_dock),
+        ("layout-c-quicklook", scene_layout_c_quicklook),
+        ("settings", scene_settings),
+        ("pin-picker", scene_pin_picker),
+        ("stack", scene_stack),
+        ("empty", scene_empty),
+    ]
+}

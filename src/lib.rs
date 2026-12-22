@@ -5,3 +5,5 @@ pub mod clipboard;
 pub mod ipc;
 pub mod state;
 pub mod store;
+pub mod tray;
+pub mod ui;
