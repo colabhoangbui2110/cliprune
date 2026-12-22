@@ -10,7 +10,7 @@ use cliprune::ipc::{
     ExtPush, IpcError, IpcRequest, IpcResponse, IpcServer, MAX_IPC_LINE_BYTES, ServerEvent,
     send_request,
 };
-use cliprune::store::LayoutKind;
+use cliprune::store::{DockEdge, LayoutKind};
 
 struct TempDir(PathBuf);
 
@@ -154,6 +154,7 @@ fn extension_hello_receives_place_push_and_tracks_disconnect() {
 
     let push = ExtPush::Place {
         layout: LayoutKind::FloatingDock,
+        dock_edge: DockEdge::Left,
         quick_look: true,
         modal_open: false,
         visible: true,

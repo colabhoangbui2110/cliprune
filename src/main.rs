@@ -17,7 +17,7 @@ use cliprune::ipc::{
     default_temp_image_dir, ensure_private_dir, send_request,
 };
 use cliprune::state::{AppState, BridgeStatus, UiEffect};
-use cliprune::store::{AutoPasteMode, Clip, LayoutKind, QueryTab, Store};
+use cliprune::store::{AutoPasteMode, Clip, DockEdge, LayoutKind, QueryTab, Store};
 use cliprune::tray::{start_tray, update_tray};
 use cliprune::ui::{
     UiModel, build_demo_scenes, handle_key_event, now_ms, target_size_for_placement, view,
@@ -83,8 +83,8 @@ fn setup_ui_cache(s: &mut UiModel, waker: Waker) {
     s.image_cache = Some(ImageCache::new(waker));
 }
 
-fn initial_size_for_layout(layout: LayoutKind) -> (f32, f32) {
-    target_size_for_placement(layout, false, false)
+fn initial_size_for_layout(layout: LayoutKind, dock_edge: DockEdge) -> (f32, f32) {
+    target_size_for_placement(layout, dock_edge, false, false)
 }
 
 fn run_headless_ui(args: Vec<String>) {
@@ -219,6 +219,7 @@ fn run_daemon(show_on_start: bool) -> i32 {
         }
     };
     let initial_layout = app_state.settings.layout;
+    let initial_dock_edge = app_state.settings.dock_edge;
     let initial_paused = app_state.settings.paused;
 
     let self_copy_guard = Arc::new(Mutex::new(SelfCopyGuard::new(SELF_COPY_SUPPRESS_MS)));
@@ -231,7 +232,11 @@ fn run_daemon(show_on_start: bool) -> i32 {
         setup: Some(setup_ui_cache),
         on_key: Some(handle_key_event),
         min_size: Some((420.0, 220.0)),
-        ..AppSpec::without_init("ClipRune", initial_size_for_layout(initial_layout), view)
+        ..AppSpec::without_init(
+            "ClipRune",
+            initial_size_for_layout(initial_layout, initial_dock_edge),
+            view,
+        )
     };
 
     let win_opts = WindowOptions::default()
@@ -304,6 +309,7 @@ fn run_daemon(show_on_start: bool) -> i32 {
         match effect {
             UiEffect::SyncPlacement {
                 layout,
+                dock_edge,
                 quick_look,
                 modal_open,
                 visible,
@@ -313,13 +319,15 @@ fn run_daemon(show_on_start: bool) -> i32 {
                     .unwrap_or_else(|e| e.into_inner())
                     .clone()
                 {
-                    let (w, h) = target_size_for_placement(layout, quick_look, modal_open);
+                    let (w, h) =
+                        target_size_for_placement(layout, dock_edge, quick_look, modal_open);
                     let width = match layout {
                         LayoutKind::BottomStrip => None,
                         LayoutKind::Spotlight | LayoutKind::FloatingDock => Some(w as u32),
                     };
                     server.push_to_extension(&ExtPush::Place {
                         layout,
+                        dock_edge,
                         quick_look,
                         modal_open,
                         visible,
@@ -344,12 +352,14 @@ fn run_daemon(show_on_start: bool) -> i32 {
                     h.update(move |s, _| {
                         let hide_ok = s.app.should_apply_delayed_hide(show_generation);
                         let layout = s.app.settings.layout;
+                        let dock_edge = s.app.settings.dock_edge;
                         let auto_paste = hide_ok
                             && s.app.settings.auto_paste == AutoPasteMode::Ydotool
                             && s.app.ydotool_ok;
-                        let _ = tx_g.send((hide_ok, layout, auto_paste));
+                        let _ = tx_g.send((hide_ok, layout, dock_edge, auto_paste));
                     });
-                    if let Ok((true, layout, auto_paste)) = rx_g.recv_timeout(Duration::from_secs(2))
+                    if let Ok((true, layout, dock_edge, auto_paste)) =
+                        rx_g.recv_timeout(Duration::from_secs(2))
                     {
                         h.hide();
                         if let Some(server) =
@@ -357,6 +367,7 @@ fn run_daemon(show_on_start: bool) -> i32 {
                         {
                             server.push_to_extension(&ExtPush::Place {
                                 layout,
+                                dock_edge,
                                 quick_look: false,
                                 modal_open: false,
                                 visible: false,

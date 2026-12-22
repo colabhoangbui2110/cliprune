@@ -62,7 +62,12 @@ export default class ClipRuneBridgeExtension extends Extension {
         this._backoffMs = 2000;
         this._seq = 0;
         this._destroyed = false;
-        this._lastPlacement = {layout: 'bottom_strip', quick_look: false, visible: false};
+        this._lastPlacement = {
+            layout: 'bottom_strip',
+            dock_edge: 'bottom',
+            quick_look: false,
+            visible: false,
+        };
         this._clipWindow = null;
         this._prevWindow = null;
         this._winSignals = [];
@@ -200,11 +205,21 @@ export default class ClipRuneBridgeExtension extends Extension {
                 x = wa.x + Math.round((wa.width - w) / 2);
                 y = wa.y + Math.round((wa.height - h) / 2);
             } else if (place.layout === 'floating_dock') {
-                const defaultH = (place.quick_look || place.modal_open) ? 660 : 356;
-                w = Math.min(place.width || 1240, maxW);
-                h = Math.min(place.height || defaultH, maxH);
-                x = wa.x + Math.round((wa.width - w) / 2);
-                y = wa.y + wa.height - h - 14;
+                const edge = place.dock_edge || 'bottom';
+                if (edge === 'left' || edge === 'right') {
+                    const defaultW = place.modal_open ? 720 : (place.quick_look ? 900 : 400);
+                    const defaultH = place.modal_open ? 620 : 760;
+                    w = Math.min(place.width || defaultW, maxW);
+                    h = Math.min(place.height || defaultH, maxH);
+                    x = edge === 'left' ? wa.x + 14 : wa.x + wa.width - w - 14;
+                    y = wa.y + Math.round((wa.height - h) / 2);
+                } else {
+                    const defaultH = (place.quick_look || place.modal_open) ? 660 : 356;
+                    w = Math.min(place.width || 1240, maxW);
+                    h = Math.min(place.height || defaultH, maxH);
+                    x = wa.x + Math.round((wa.width - w) / 2);
+                    y = edge === 'top' ? wa.y + 14 : wa.y + wa.height - h - 14;
+                }
             } else {
                 const defaultH = place.modal_open ? 620 : 368;
                 h = Math.min(place.height || defaultH, place.modal_open ? maxH : wa.height);

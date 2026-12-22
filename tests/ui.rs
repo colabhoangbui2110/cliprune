@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use cliprune::classify::{ClipKind, sha256_hex};
 use cliprune::state::{AppState, BridgeStatus};
-use cliprune::store::{LayoutKind, NewClip, QueryTab, Store};
+use cliprune::store::{DockEdge, LayoutKind, NewClip, QueryTab, Store};
 use cliprune::ui::{UiModel, view};
 use rune::{Env, Key, KeyEvent, Runtime};
 
@@ -289,4 +289,32 @@ fn pinboard_empty_state_renders() {
     rt.frame(0.0);
     assert!(rt.find("empty-state").is_some());
     assert!(rt.state.app.clips.is_empty());
+}
+
+#[test]
+fn floating_dock_edge_selector_updates_edge_and_has_no_drag_handle() {
+    let (_tmp, mut model) = make_model("dock-edge-ui");
+    model.app.set_layout(LayoutKind::FloatingDock);
+    let env = Env { system_dark: true, scale: 1.0 };
+    let mut rt = Runtime::new(model, view, (1240.0, 660.0), env);
+    rt.frame(0.0);
+    assert!(rt.find("window-drag-handle").is_none());
+
+    rt.click("settings-btn");
+    rt.frame(1.0 / 60.0);
+    rt.click("dock-edge-left");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.app.settings.dock_edge, DockEdge::Left);
+
+    rt.click("dock-edge-right");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.app.settings.dock_edge, DockEdge::Right);
+
+    rt.click("dock-edge-top");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.app.settings.dock_edge, DockEdge::Top);
+
+    rt.click("dock-edge-bottom");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.app.settings.dock_edge, DockEdge::Bottom);
 }

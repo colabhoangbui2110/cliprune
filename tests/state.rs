@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use cliprune::classify::{ClipKind, sha256_hex};
 use cliprune::state::{ActionKey, AppState, BLUR_GRACE_MS, BridgeStatus, UiEffect};
-use cliprune::store::{LayoutKind, NewClip, QueryTab, Store};
+use cliprune::store::{DockEdge, LayoutKind, NewClip, QueryTab, Store};
 
 struct TempDir(PathBuf);
 
@@ -361,4 +361,26 @@ fn open_pin_picker_works_when_clips_empty() {
     let fx = st.open_pin_picker();
     assert!(st.pin_picker_open);
     assert!(fx.iter().any(|e| matches!(e, UiEffect::SyncPlacement { modal_open: true, .. })));
+}
+
+#[test]
+fn vertical_floating_dock_uses_up_down_navigation_and_emits_dock_edge() {
+    let (_tmp, mut st) = make_state("dock-edge");
+    st.on_ingest(new_text("one", 1), 1).unwrap();
+    st.on_ingest(new_text("two", 2), 2).unwrap();
+    st.set_layout(LayoutKind::FloatingDock);
+    let fx = st.set_dock_edge(DockEdge::Left);
+    assert_eq!(st.settings.dock_edge, DockEdge::Left);
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        UiEffect::SyncPlacement { dock_edge: DockEdge::Left, .. }
+    )));
+
+    assert_eq!(st.selected_index, 0);
+    st.handle_key(ActionKey::Right, 10);
+    assert_eq!(st.selected_index, 0);
+    st.handle_key(ActionKey::Down, 11);
+    assert_eq!(st.selected_index, 1);
+    st.handle_key(ActionKey::Up, 12);
+    assert_eq!(st.selected_index, 0);
 }

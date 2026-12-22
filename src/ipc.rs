@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::store::LayoutKind;
+use crate::store::{DockEdge, LayoutKind};
 
 pub const MAX_IPC_LINE_BYTES: usize = 1024 * 1024;
 
@@ -98,6 +98,8 @@ pub enum IpcRequest {
 pub enum ExtPush {
     Place {
         layout: LayoutKind,
+        #[serde(default)]
+        dock_edge: DockEdge,
         quick_look: bool,
         modal_open: bool,
         visible: bool,

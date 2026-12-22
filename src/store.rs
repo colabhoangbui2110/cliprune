@@ -132,9 +132,53 @@ impl AutoPasteMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockEdge {
+    #[default]
+    Bottom,
+    Top,
+    Left,
+    Right,
+}
+
+impl DockEdge {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Bottom => "bottom",
+            Self::Top => "top",
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "top" => Self::Top,
+            "left" => Self::Left,
+            "right" => Self::Right,
+            _ => Self::Bottom,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Bottom => "Dưới",
+            Self::Top => "Trên",
+            Self::Left => "Trái",
+            Self::Right => "Phải",
+        }
+    }
+
+    pub fn is_vertical(&self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
     pub layout: LayoutKind,
+    pub dock_edge: DockEdge,
     pub theme: ThemeMode,
     pub max_history: usize,
     pub auto_paste: AutoPasteMode,
@@ -145,6 +189,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             layout: LayoutKind::BottomStrip,
+            dock_edge: DockEdge::Bottom,
             theme: ThemeMode::System,
             max_history: 500,
             auto_paste: AutoPasteMode::Off,
@@ -836,6 +881,9 @@ impl Store {
         if let Some(v) = self.get_setting_raw("layout")? {
             s.layout = LayoutKind::from_str_lossy(&v);
         }
+        if let Some(v) = self.get_setting_raw("dock_edge")? {
+            s.dock_edge = DockEdge::from_str_lossy(&v);
+        }
         if let Some(v) = self.get_setting_raw("theme")? {
             s.theme = ThemeMode::from_str_lossy(&v);
         }
@@ -855,6 +903,7 @@ impl Store {
 
     pub fn save_settings(&self, settings: &Settings) -> Result<(), StoreError> {
         self.set_setting_raw("layout", settings.layout.as_str())?;
+        self.set_setting_raw("dock_edge", settings.dock_edge.as_str())?;
         self.set_setting_raw("theme", settings.theme.as_str())?;
         self.set_setting_raw("max_history", &settings.max_history.to_string())?;
         self.set_setting_raw("auto_paste", settings.auto_paste.as_str())?;

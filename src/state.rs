@@ -1,7 +1,7 @@
 use crate::classify::ClipKind;
 use crate::store::{
-    AutoPasteMode, Clip, ClipQuery, LayoutKind, NewClip, Pinboard, QueryTab, Settings, Store,
-    StoreError, ThemeMode,
+    AutoPasteMode, Clip, ClipQuery, DockEdge, LayoutKind, NewClip, Pinboard, QueryTab, Settings,
+    Store, StoreError, ThemeMode,
 };
 
 pub const BLUR_GRACE_MS: i64 = 250;
@@ -36,6 +36,7 @@ pub enum UiEffect {
     HidePanel,
     SyncPlacement {
         layout: LayoutKind,
+        dock_edge: DockEdge,
         quick_look: bool,
         modal_open: bool,
         visible: bool,
@@ -256,10 +257,17 @@ impl AppState {
     fn placement_effect(&self) -> UiEffect {
         UiEffect::SyncPlacement {
             layout: self.settings.layout,
+            dock_edge: self.settings.dock_edge,
             quick_look: self.quick_look,
             modal_open: self.settings_open || self.pin_picker_open,
             visible: self.visible,
         }
+    }
+
+    fn uses_vertical_nav(&self) -> bool {
+        self.settings.layout == LayoutKind::Spotlight
+            || (self.settings.layout == LayoutKind::FloatingDock
+                && self.settings.dock_edge.is_vertical())
     }
 
     pub fn should_apply_delayed_hide(&self, generation: u64) -> bool {
@@ -334,25 +342,25 @@ impl AppState {
 
         match key {
             ActionKey::Left => {
-                if self.settings.layout != LayoutKind::Spotlight {
+                if !self.uses_vertical_nav() {
                     self.move_selection(-1);
                 }
                 Vec::new()
             }
             ActionKey::Right => {
-                if self.settings.layout != LayoutKind::Spotlight {
+                if !self.uses_vertical_nav() {
                     self.move_selection(1);
                 }
                 Vec::new()
             }
             ActionKey::Up => {
-                if self.settings.layout == LayoutKind::Spotlight {
+                if self.uses_vertical_nav() {
                     self.move_selection(-1);
                 }
                 Vec::new()
             }
             ActionKey::Down => {
-                if self.settings.layout == LayoutKind::Spotlight {
+                if self.uses_vertical_nav() {
                     self.move_selection(1);
                 }
                 Vec::new()
@@ -417,25 +425,25 @@ impl AppState {
                 Vec::new()
             }
             ActionKey::ShiftLeft => {
-                if self.tab == QueryTab::Stack && self.settings.layout != LayoutKind::Spotlight {
+                if self.tab == QueryTab::Stack && !self.uses_vertical_nav() {
                     self.reorder_selected_stack(-1);
                 }
                 Vec::new()
             }
             ActionKey::ShiftRight => {
-                if self.tab == QueryTab::Stack && self.settings.layout != LayoutKind::Spotlight {
+                if self.tab == QueryTab::Stack && !self.uses_vertical_nav() {
                     self.reorder_selected_stack(1);
                 }
                 Vec::new()
             }
             ActionKey::ShiftUp => {
-                if self.tab == QueryTab::Stack && self.settings.layout == LayoutKind::Spotlight {
+                if self.tab == QueryTab::Stack && self.uses_vertical_nav() {
                     self.reorder_selected_stack(-1);
                 }
                 Vec::new()
             }
             ActionKey::ShiftDown => {
-                if self.tab == QueryTab::Stack && self.settings.layout == LayoutKind::Spotlight {
+                if self.tab == QueryTab::Stack && self.uses_vertical_nav() {
                     self.reorder_selected_stack(1);
                 }
                 Vec::new()
@@ -527,6 +535,12 @@ impl AppState {
 
     pub fn set_layout(&mut self, layout: LayoutKind) -> Vec<UiEffect> {
         self.settings.layout = layout;
+        let _ = self.store.save_settings(&self.settings);
+        vec![self.placement_effect()]
+    }
+
+    pub fn set_dock_edge(&mut self, edge: DockEdge) -> Vec<UiEffect> {
+        self.settings.dock_edge = edge;
         let _ = self.store.save_settings(&self.settings);
         vec![self.placement_effect()]
     }

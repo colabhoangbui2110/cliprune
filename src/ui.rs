@@ -13,7 +13,7 @@ use crate::classify::{
     ClipKind, format_bytes, parse_color_rgba, parse_file_uris, sha256_hex, truncate_chars,
 };
 use crate::state::{ActionKey, AppState, UiEffect};
-use crate::store::{AutoPasteMode, Clip, LayoutKind, NewClip, QueryTab, ThemeMode};
+use crate::store::{AutoPasteMode, Clip, DockEdge, LayoutKind, NewClip, QueryTab, ThemeMode};
 
 const PINBOARD_COLORS: [&str; 6] = [
     "#8b5cf6", "#10b981", "#3b82f6", "#f97316", "#ec4899", "#eab308",
@@ -36,13 +36,30 @@ pub struct UiModel {
     pub ydotool_status: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CardMode {
+    Wide,
+    Compact,
+    Sidebar,
+}
+
 pub fn target_size_for_placement(
     layout: LayoutKind,
+    dock_edge: DockEdge,
     quick_look: bool,
     modal_open: bool,
 ) -> (f32, f32) {
     match layout {
         LayoutKind::Spotlight => (1060.0, 640.0),
+        LayoutKind::FloatingDock if dock_edge.is_vertical() => {
+            if modal_open {
+                (720.0, 620.0)
+            } else if quick_look {
+                (900.0, 760.0)
+            } else {
+                (400.0, 760.0)
+            }
+        }
         LayoutKind::FloatingDock => (
             1240.0,
             if quick_look || modal_open {
@@ -102,6 +119,7 @@ impl UiModel {
                 tx.focus("search-input", true);
             } else if let UiEffect::SyncPlacement {
                 layout,
+                dock_edge,
                 quick_look,
                 modal_open,
                 visible: true,
@@ -109,6 +127,7 @@ impl UiModel {
             {
                 tx.resize_window_instant(target_size_for_placement(
                     layout,
+                    dock_edge,
                     quick_look,
                     modal_open,
                 ));
@@ -722,27 +741,18 @@ fn top_toolbar(s: &UiModel, p: Palette, compact: bool) -> El {
                 ),
         );
 
-    let draggable = s.app.settings.layout != LayoutKind::BottomStrip;
-    let mut bar = row().w_full().gap(8.0).center_y();
-    if draggable {
-        bar = bar.window_drag_only().child(
-            row()
-                .key("window-drag-handle")
-                .h(28.0)
-                .px(4.0)
-                .center()
-                .window_drag_only()
-                .child(text("⋮⋮").font(TextStyle::new(13.0, 600.0)).color(p.muted)),
-        );
-    }
-    bar.child(search_bar(
-        s,
-        p,
-        Some(if compact { 210.0 } else { 260.0 }),
-        compact,
-    ))
-    .child(tabs)
-    .child(right_controls)
+    row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(search_bar(
+            s,
+            p,
+            Some(if compact { 215.0 } else { 260.0 }),
+            compact,
+        ))
+        .child(tabs)
+        .child(right_controls)
 }
 
 fn filter_chips(s: &UiModel, p: Palette) -> El {
@@ -885,10 +895,9 @@ fn context_subbar(s: &UiModel, p: Palette, compact: bool) -> El {
         .child(right)
 }
 
-fn clip_card(s: &UiModel, idx: usize, clip: &Clip, p: Palette, compact: bool, now: i64) -> El {
+fn clip_card(s: &UiModel, idx: usize, clip: &Clip, p: Palette, mode: CardMode, now: i64) -> El {
     let selected = idx == s.app.selected_index;
-    let w = if compact { 248.0 } else { 276.0 };
-    let max_h = if compact { 232.0 } else { 244.0 };
+    let compact = mode != CardMode::Wide;
     let hc = kind_color(clip.kind);
     let slot_badge = if idx < 9 {
         format!("Alt+{}", idx + 1)
@@ -1023,11 +1032,8 @@ fn clip_card(s: &UiModel, idx: usize, clip: &Clip, p: Palette, compact: bool, no
         )
         .child(footer_actions);
 
-    col()
+    let card = col()
         .key(format!("clip-card-{idx}"))
-        .w(w)
-        .h_full()
-        .max_h(max_h)
         .radius(radius::LG)
         .clip_rounded(radius::LG)
         .fill(p.card)
@@ -1038,7 +1044,13 @@ fn clip_card(s: &UiModel, idx: usize, clip: &Clip, p: Palette, compact: bool, no
         .motion(motion::SNAPPY)
         .child(header)
         .child(body)
-        .child(footer)
+        .child(footer);
+
+    match mode {
+        CardMode::Wide => card.w(276.0).h_full().max_h(244.0),
+        CardMode::Compact => card.w(248.0).h_full().max_h(232.0),
+        CardMode::Sidebar => card.w_full().h(152.0),
+    }
 }
 
 fn empty_state(s: &UiModel, p: Palette) -> El {
@@ -1116,7 +1128,7 @@ fn layout_bottom_strip(s: &UiModel, p: Palette, now: i64) -> El {
                     .clips
                     .iter()
                     .enumerate()
-                    .map(|(i, c)| clip_card(s, i, c, p, false, now)),
+                    .map(|(i, c)| clip_card(s, i, c, p, CardMode::Wide, now)),
             )
     };
 
@@ -1538,6 +1550,7 @@ fn quick_look_drawer(
     now: i64,
     width: Option<f32>,
     height: Option<f32>,
+    fill_row: bool,
 ) -> El {
     let inner = preview_pane(s, p, now, true);
     let mut drawer = col()
@@ -1548,6 +1561,9 @@ fn quick_look_drawer(
         .fill(p.surface)
         .motion(motion::SNAPPY)
         .child(inner);
+    if fill_row {
+        return drawer.grow(1.0).h_full();
+    }
     drawer = match width {
         Some(w) => drawer.w(w),
         None => drawer.w_full(),
@@ -1558,7 +1574,245 @@ fn quick_look_drawer(
     }
 }
 
+fn sidebar_toolbar(s: &UiModel, p: Palette) -> El {
+    let mut tabs = row()
+        .w_full()
+        .gap(5.0)
+        .center_y()
+        .scroll_x()
+        .scroll_x_wheel(true)
+        .child(
+            pill_button_h(
+                "tab-history",
+                "History",
+                s.app.tab == QueryTab::History,
+                p.accent,
+                p,
+                26.0,
+                11.0,
+            )
+            .on_press(|m: &mut UiModel| m.app.set_tab(QueryTab::History)),
+        )
+        .child(el().w(1.0).h(16.0).mx(1.0).fill(p.border_strong));
+
+    for pb in &s.app.pinboards {
+        let id = pb.id;
+        let active = s.app.tab == QueryTab::Pinboard(id);
+        let accent = hex_or(&pb.color, p.accent);
+        let label = if pb.count > 0 {
+            format!("{} ({})", pb.name, pb.count)
+        } else {
+            pb.name.clone()
+        };
+        tabs = tabs.child(
+            dot_pill_button(
+                format!("tab-pinboard-{id}"),
+                label,
+                accent,
+                active,
+                accent,
+                None,
+                None,
+                p,
+            )
+            .on_press(move |m: &mut UiModel| m.app.set_tab(QueryTab::Pinboard(id))),
+        );
+    }
+
+    let stack_label = if s.app.stack_recording {
+        format!("● Stack ({})", s.app.counts.2)
+    } else {
+        format!("Stack ({})", s.app.counts.2)
+    };
+    let stack_accent = if s.app.stack_recording {
+        p.danger
+    } else {
+        hex_or("#6366f1", p.accent)
+    };
+
+    tabs = tabs
+        .child(
+            row()
+                .key("pinboard-add-btn")
+                .role("button")
+                .label("Tạo hoặc quản lý Pinboard")
+                .size(26.0, 26.0)
+                .center()
+                .radius(999.0)
+                .fill(p.pill)
+                .hover_fill(p.pill_hover)
+                .border(1.0, p.border)
+                .on_press(|m: &mut UiModel, tx: &mut Tx| {
+                    let fx = m.app.open_pin_picker();
+                    m.emit_effects(fx, tx);
+                })
+                .child(text("+").font(TextStyle::new(14.0, 600.0)).color(p.muted)),
+        )
+        .child(
+            pill_button_h(
+                "tab-stack",
+                stack_label,
+                s.app.tab == QueryTab::Stack,
+                stack_accent,
+                p,
+                26.0,
+                11.0,
+            )
+            .on_press(|m: &mut UiModel| m.app.set_tab(QueryTab::Stack)),
+        );
+
+    let pause_btn = if s.app.settings.paused {
+        pill_button_h("pause-btn", "⏸", true, p.danger, p, 30.0, 12.0)
+    } else {
+        dot_pill_button(
+            "pause-btn",
+            "Ghi",
+            p.success,
+            false,
+            p.success,
+            Some(rgba(0.06, 0.72, 0.51, if p.dark { 0.14 } else { 0.10 })),
+            Some(rgba(0.06, 0.72, 0.51, if p.dark { 0.35 } else { 0.28 })),
+            p,
+        )
+    }
+    .on_press(|m: &mut UiModel, tx: &mut Tx| {
+        let fx = m.app.toggle_paused();
+        m.emit_effects(fx, tx);
+    });
+
+    let top_row = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(search_bar(s, p, None, true))
+        .child(pause_btn)
+        .child(
+            row()
+                .key("settings-btn")
+                .role("button")
+                .label("Settings")
+                .size(30.0, 30.0)
+                .center()
+                .radius(999.0)
+                .fill(if s.app.settings_open {
+                    p.accent
+                } else {
+                    p.pill
+                })
+                .hover_fill(if s.app.settings_open {
+                    p.accent
+                } else {
+                    p.pill_hover
+                })
+                .border(1.0, p.border)
+                .on_press(|m: &mut UiModel, tx: &mut Tx| {
+                    let fx = m.app.handle_key(ActionKey::OpenSettings, now_ms());
+                    m.emit_effects(fx, tx);
+                })
+                .child(
+                    text("⚙")
+                        .font(TextStyle::new(15.0, 500.0))
+                        .color(if s.app.settings_open {
+                            Color::WHITE
+                        } else {
+                            p.text
+                        }),
+                ),
+        );
+
+    let subbar_row = row()
+        .w_full()
+        .scroll_x()
+        .scroll_x_wheel(true)
+        .child(context_subbar(s, p, true));
+
+    col()
+        .w_full()
+        .gap(6.0)
+        .child(top_row)
+        .child(tabs)
+        .child(subbar_row)
+}
+
 fn layout_floating_dock(s: &UiModel, p: Palette, now: i64) -> El {
+    let edge = s.app.settings.dock_edge;
+
+    if edge.is_vertical() {
+        let cards = if s.app.clips.is_empty() {
+            empty_state(s, p)
+        } else {
+            col()
+                .key("dock-scroll")
+                .w_full()
+                .grow(1.0)
+                .gap(8.0)
+                .scroll(ScrollSpec::default())
+                .children(
+                    s.app
+                        .clips
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| clip_card(s, i, c, p, CardMode::Sidebar, now)),
+                )
+        };
+
+        let mut dock = col()
+            .h_full()
+            .px(12.0)
+            .py(10.0)
+            .gap(8.0)
+            .radius(18.0)
+            .clip_rounded(18.0)
+            .fill(p.surface)
+            .border(1.0, p.border_strong)
+            .child(sidebar_toolbar(s, p))
+            .child(cards)
+            .child(
+                row()
+                    .w_full()
+                    .h(18.0)
+                    .justify_between()
+                    .center_y()
+                    .child(
+                        text("↑/↓ Chọn · Enter Copy · Space Xem")
+                            .font(TextStyle::new(11.0, 400.0))
+                            .color(p.muted),
+                    )
+                    .child(
+                        text(format!("{} mục", s.app.clips.len()))
+                            .font(TextStyle::new(11.0, 500.0))
+                            .color(p.muted),
+                    ),
+            );
+        dock = if s.app.quick_look {
+            dock.w(388.0)
+        } else {
+            dock.w_full()
+        };
+
+        let root = row()
+            .key("layout-floating-dock")
+            .w_full()
+            .h_full()
+            .fill(Color::TRANSPARENT)
+            .px(6.0)
+            .py(4.0)
+            .gap(8.0);
+        return if edge == DockEdge::Left {
+            let mut r = root.child(dock);
+            if s.app.quick_look {
+                r = r.child(quick_look_drawer(s, p, now, None, None, true));
+            }
+            r
+        } else {
+            let mut r = root;
+            if s.app.quick_look {
+                r = r.child(quick_look_drawer(s, p, now, None, None, true));
+            }
+            r.child(dock)
+        };
+    }
+
     let cards = if s.app.clips.is_empty() {
         empty_state(s, p)
     } else {
@@ -1574,7 +1828,7 @@ fn layout_floating_dock(s: &UiModel, p: Palette, now: i64) -> El {
                     .clips
                     .iter()
                     .enumerate()
-                    .map(|(i, c)| clip_card(s, i, c, p, true, now)),
+                    .map(|(i, c)| clip_card(s, i, c, p, CardMode::Compact, now)),
             )
     };
 
@@ -1618,12 +1872,20 @@ fn layout_floating_dock(s: &UiModel, p: Palette, now: i64) -> El {
         .px(6.0)
         .py(4.0)
         .gap(8.0)
-        .justify_end()
         .items_center();
-    if s.app.quick_look {
-        root = root.child(quick_look_drawer(s, p, now, None, None));
+    if edge == DockEdge::Top {
+        root = root.justify_start().child(dock);
+        if s.app.quick_look {
+            root = root.child(quick_look_drawer(s, p, now, None, None, false));
+        }
+        root
+    } else {
+        root = root.justify_end();
+        if s.app.quick_look {
+            root = root.child(quick_look_drawer(s, p, now, None, None, false));
+        }
+        root.child(dock)
     }
-    root.child(dock)
 }
 
 fn modal_radius(layout: LayoutKind) -> f32 {
@@ -1668,6 +1930,29 @@ fn settings_modal(s: &UiModel, p: Palette) -> El {
                 })
                 .child(text(title).font(TextStyle::new(13.0, 600.0)).color(p.text))
                 .child(text(desc).font(TextStyle::new(11.5, 400.0)).color(p.muted))
+        }),
+    );
+
+    let dock_edge_row = row().gap(6.0).children(
+        [
+            DockEdge::Bottom,
+            DockEdge::Top,
+            DockEdge::Left,
+            DockEdge::Right,
+        ]
+        .into_iter()
+        .map(|edge| {
+            pill_button(
+                format!("dock-edge-{}", edge.as_str()),
+                edge.label(),
+                s.app.settings.dock_edge == edge,
+                p.accent,
+                p,
+            )
+            .on_press(move |m: &mut UiModel, tx: &mut Tx| {
+                let fx = m.app.set_dock_edge(edge);
+                m.emit_effects(fx, tx);
+            })
         }),
     );
 
@@ -1742,6 +2027,17 @@ fn settings_modal(s: &UiModel, p: Palette) -> El {
                 .gap(5.0)
                 .child(text("Layout").font(TextStyle::new(12.5, 600.0)).color(p.muted))
                 .child(layout_cards),
+        )
+        .child(
+            row()
+                .justify_between()
+                .center_y()
+                .child(
+                    text("Vị trí Floating Dock")
+                        .font(TextStyle::new(12.5, 600.0))
+                        .color(p.muted),
+                )
+                .child(dock_edge_row),
         )
         .child(
             row()
@@ -1841,7 +2137,7 @@ fn settings_modal(s: &UiModel, p: Palette) -> El {
         .key("settings-modal")
         .w(640.0)
         .h_full()
-        .max_h(456.0)
+        .max_h(496.0)
         .padding(16.0)
         .gap(12.0)
         .radius(16.0)
@@ -2146,7 +2442,7 @@ pub fn view(s: &UiModel, cx: &mut Cx<UiModel>) -> El {
                 .hit()
                 .fill(rgba(0.0, 0.0, 0.0, 0.48))
                 .center()
-                .child(quick_look_drawer(s, p, now, Some(780.0), Some(266.0))),
+                .child(quick_look_drawer(s, p, now, Some(780.0), Some(266.0), false)),
         );
     }
 
@@ -2340,6 +2636,30 @@ fn scene_layout_c_quicklook(s: &mut UiModel) {
     s.app.quick_look = true;
 }
 
+fn scene_layout_c_dock_left(s: &mut UiModel) {
+    seed_demo_data(s);
+    s.app.set_layout(LayoutKind::FloatingDock);
+    s.app.set_dock_edge(DockEdge::Left);
+    s.app.set_theme(ThemeMode::Dark);
+    s.app.quick_look = false;
+}
+
+fn scene_layout_c_dock_right_ql(s: &mut UiModel) {
+    seed_demo_data(s);
+    s.app.set_layout(LayoutKind::FloatingDock);
+    s.app.set_dock_edge(DockEdge::Right);
+    s.app.set_theme(ThemeMode::Dark);
+    s.app.quick_look = true;
+}
+
+fn scene_layout_c_dock_top(s: &mut UiModel) {
+    seed_demo_data(s);
+    s.app.set_layout(LayoutKind::FloatingDock);
+    s.app.set_dock_edge(DockEdge::Top);
+    s.app.set_theme(ThemeMode::Dark);
+    s.app.quick_look = true;
+}
+
 fn scene_settings(s: &mut UiModel) {
     seed_demo_data(s);
     s.app.set_layout(LayoutKind::Spotlight);
@@ -2383,6 +2703,9 @@ pub fn build_demo_scenes() -> &'static [(&'static str, fn(&mut UiModel))] {
         ("layout-b-dark", scene_layout_b_dark),
         ("layout-c-dock", scene_layout_c_dock),
         ("layout-c-quicklook", scene_layout_c_quicklook),
+        ("layout-c-dock-left", scene_layout_c_dock_left),
+        ("layout-c-dock-right-ql", scene_layout_c_dock_right_ql),
+        ("layout-c-dock-top", scene_layout_c_dock_top),
         ("settings", scene_settings),
         ("pin-picker", scene_pin_picker),
         ("stack", scene_stack),

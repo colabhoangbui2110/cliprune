@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use cliprune::classify::{ClipKind, sha256_hex};
 use cliprune::store::{
-    AutoPasteMode, ClipQuery, LayoutKind, NewClip, QueryTab, Settings, Store, ThemeMode,
+    AutoPasteMode, ClipQuery, DockEdge, LayoutKind, NewClip, QueryTab, Settings, Store, ThemeMode,
 };
 
 struct TempDir(PathBuf);
@@ -242,6 +242,7 @@ fn settings_round_trip() {
     let store = Store::open(&tmp.0).unwrap();
     let custom = Settings {
         layout: LayoutKind::FloatingDock,
+        dock_edge: DockEdge::Right,
         theme: ThemeMode::Light,
         max_history: 1000,
         auto_paste: AutoPasteMode::Ydotool,
