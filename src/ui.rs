@@ -12,7 +12,7 @@ use rune::{
 use crate::classify::{
     ClipKind, format_bytes, parse_color_rgba, parse_file_uris, sha256_hex, truncate_chars,
 };
-use crate::state::{ActionKey, AppState, BridgeStatus, UiEffect};
+use crate::state::{ActionKey, AppState, UiEffect};
 use crate::store::{AutoPasteMode, Clip, LayoutKind, NewClip, QueryTab, ThemeMode};
 
 const PINBOARD_COLORS: [&str; 6] = [
@@ -106,7 +106,6 @@ impl UiModel {
                 modal_open,
                 visible: true,
             } = effect
-                && self.app.bridge_status != BridgeStatus::GnomeExtension
             {
                 tx.resize_window_instant(target_size_for_placement(
                     layout,
@@ -723,18 +722,27 @@ fn top_toolbar(s: &UiModel, p: Palette, compact: bool) -> El {
                 ),
         );
 
-    row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(search_bar(
-            s,
-            p,
-            Some(if compact { 215.0 } else { 260.0 }),
-            compact,
-        ))
-        .child(tabs)
-        .child(right_controls)
+    let draggable = s.app.settings.layout != LayoutKind::BottomStrip;
+    let mut bar = row().w_full().gap(8.0).center_y();
+    if draggable {
+        bar = bar.window_drag_only().child(
+            row()
+                .key("window-drag-handle")
+                .h(28.0)
+                .px(4.0)
+                .center()
+                .window_drag_only()
+                .child(text("⋮⋮").font(TextStyle::new(13.0, 600.0)).color(p.muted)),
+        );
+    }
+    bar.child(search_bar(
+        s,
+        p,
+        Some(if compact { 210.0 } else { 260.0 }),
+        compact,
+    ))
+    .child(tabs)
+    .child(right_controls)
 }
 
 fn filter_chips(s: &UiModel, p: Palette) -> El {
@@ -1724,38 +1732,14 @@ fn settings_modal(s: &UiModel, p: Palette) -> El {
         _ => p.success,
     };
 
-    let sheet = col()
-        .key("settings-modal")
-        .w(640.0)
-        .max_h(540.0)
+    let body = col()
+        .w_full()
+        .grow(1.0)
         .scroll(ScrollSpec::default())
-        .padding(20.0)
-        .gap(14.0)
-        .radius(16.0)
-        .fill(p.surface)
-        .border(1.0, p.border_strong)
-        .motion(motion::SNAPPY)
-        .child(
-            row()
-                .justify_between()
-                .center_y()
-                .child(
-                    text("Settings — ClipRune")
-                        .font(TextStyle::new(15.5, 600.0))
-                        .color(p.text),
-                )
-                .child(
-                    action_btn("settings-close", "Close", p, false).on_press(
-                        |m: &mut UiModel, tx: &mut Tx| {
-                            let fx = m.app.close_settings();
-                            m.emit_effects(fx, tx);
-                        },
-                    ),
-                ),
-        )
+        .gap(11.0)
         .child(
             col()
-                .gap(6.0)
+                .gap(5.0)
                 .child(text("Layout").font(TextStyle::new(12.5, 600.0)).color(p.muted))
                 .child(layout_cards),
         )
@@ -1853,9 +1837,44 @@ fn settings_modal(s: &UiModel, p: Palette) -> El {
                 ),
         );
 
+    let sheet = col()
+        .key("settings-modal")
+        .w(640.0)
+        .h_full()
+        .max_h(456.0)
+        .padding(16.0)
+        .gap(12.0)
+        .radius(16.0)
+        .clip_rounded(16.0)
+        .fill(p.surface)
+        .border(1.0, p.border_strong)
+        .motion(motion::SNAPPY)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(
+                    text("Settings — ClipRune")
+                        .font(TextStyle::new(15.5, 600.0))
+                        .color(p.text),
+                )
+                .child(
+                    action_btn("settings-close", "Close", p, false).on_press(
+                        |m: &mut UiModel, tx: &mut Tx| {
+                            let fx = m.app.close_settings();
+                            m.emit_effects(fx, tx);
+                        },
+                    ),
+                ),
+        )
+        .child(body);
+
     el().key("settings-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .hit()
+        .py(12.0)
+        .px(16.0)
         .radius(modal_radius(s.app.settings.layout))
         .fill(rgba(0.0, 0.0, 0.0, if p.dark { 0.72 } else { 0.42 }))
         .center()
@@ -1994,40 +2013,11 @@ fn pin_picker_modal(s: &UiModel, p: Palette) -> El {
         })
     };
 
-    let sheet = col()
-        .key("pin-picker-modal")
-        .w(460.0)
-        .max_h(480.0)
+    let picker_body = col()
+        .w_full()
+        .grow(1.0)
         .scroll(ScrollSpec::default())
-        .padding(18.0)
-        .gap(12.0)
-        .radius(14.0)
-        .fill(p.surface)
-        .border(1.0, p.border_strong)
-        .motion(motion::SNAPPY)
-        .child(
-            row()
-                .justify_between()
-                .center_y()
-                .child(
-                    text(if selected_id.is_some() {
-                        "Ghim vào Pinboard"
-                    } else {
-                        "Quản lý Pinboard"
-                    })
-                    .font(TextStyle::new(14.5, 600.0))
-                    .color(p.text),
-                )
-                .child(
-                    action_btn("pin-picker-close", "Close", p, false).on_press(
-                        |m: &mut UiModel, tx: &mut Tx| {
-                            m.editing_pinboard_id = None;
-                            let fx = m.app.handle_key(ActionKey::Escape, now_ms());
-                            m.emit_effects(fx, tx);
-                        },
-                    ),
-                ),
-        )
+        .gap(10.0)
         .child(board_rows)
         .child(
             col()
@@ -2076,9 +2066,49 @@ fn pin_picker_modal(s: &UiModel, p: Palette) -> El {
                 .child(color_swatches),
         );
 
+    let sheet = col()
+        .key("pin-picker-modal")
+        .w(460.0)
+        .h_full()
+        .max_h(410.0)
+        .padding(16.0)
+        .gap(10.0)
+        .radius(14.0)
+        .clip_rounded(14.0)
+        .fill(p.surface)
+        .border(1.0, p.border_strong)
+        .motion(motion::SNAPPY)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(
+                    text(if selected_id.is_some() {
+                        "Ghim vào Pinboard"
+                    } else {
+                        "Quản lý Pinboard"
+                    })
+                    .font(TextStyle::new(14.5, 600.0))
+                    .color(p.text),
+                )
+                .child(
+                    action_btn("pin-picker-close", "Close", p, false).on_press(
+                        |m: &mut UiModel, tx: &mut Tx| {
+                            m.editing_pinboard_id = None;
+                            let fx = m.app.handle_key(ActionKey::Escape, now_ms());
+                            m.emit_effects(fx, tx);
+                        },
+                    ),
+                ),
+        )
+        .child(picker_body);
+
     el().key("pin-picker-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .hit()
+        .py(12.0)
+        .px(16.0)
         .radius(modal_radius(s.app.settings.layout))
         .fill(rgba(0.0, 0.0, 0.0, if p.dark { 0.72 } else { 0.42 }))
         .center()
