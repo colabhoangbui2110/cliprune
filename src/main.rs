@@ -100,7 +100,8 @@ fn run_headless_ui(args: Vec<String>) {
         scenes: build_demo_scenes(),
         setup: Some(setup_ui_cache),
         on_key: Some(handle_key_event),
-        ..AppSpec::without_init("ClipRune", (1280.0, 320.0), view)
+        min_size: Some((420.0, 220.0)),
+        ..AppSpec::without_init("ClipRune", (1280.0, 305.0), view)
     };
     App::new(spec).with_state(model).args(args).run();
     let _ = fs::remove_dir_all(&temp_dir);
@@ -142,6 +143,22 @@ fn send_cli(sock: &Path, req: IpcRequest, autostart: bool) -> i32 {
     }
 }
 
+fn env_activation_token() -> Option<String> {
+    std::env::var("XDG_ACTIVATION_TOKEN")
+        .or_else(|_| std::env::var("DESKTOP_STARTUP_ID"))
+        .ok()
+        .filter(|s| !s.is_empty())
+}
+
+fn open_with_token(handle: &rune::AppHandle<UiModel>, token: Option<String>) {
+    if let Some(tok) = token.filter(|t| !t.is_empty()) {
+        handle.activate(tok);
+    } else {
+        handle.open();
+    }
+    handle.focus();
+}
+
 fn run_daemon(show_on_start: bool) -> i32 {
     let sock_path = default_socket_path();
     let temp_dir = default_temp_image_dir();
@@ -162,7 +179,12 @@ fn run_daemon(show_on_start: bool) -> i32 {
         Err(IpcError::AlreadyRunning(p)) => {
             eprintln!("cliprune: already running at {}", p.display());
             if show_on_start {
-                let _ = send_request(&sock_path, &IpcRequest::Show);
+                let _ = send_request(
+                    &sock_path,
+                    &IpcRequest::Show {
+                        activation_token: env_activation_token(),
+                    },
+                );
             }
             return 0;
         }
@@ -206,6 +228,7 @@ fn run_daemon(show_on_start: bool) -> i32 {
     let spec = AppSpec::<UiModel> {
         setup: Some(setup_ui_cache),
         on_key: Some(handle_key_event),
+        min_size: Some((420.0, 220.0)),
         ..AppSpec::without_init("ClipRune", initial_size_for_layout(initial_layout), view)
     };
 
@@ -364,7 +387,7 @@ fn run_daemon(show_on_start: bool) -> i32 {
 
     let dispatch_req: Arc<dyn Fn(IpcRequest) -> IpcResponse + Send + Sync> =
         Arc::new(move |req: IpcRequest| match req {
-            IpcRequest::Toggle => {
+            IpcRequest::Toggle { activation_token } => {
                 let (tx_v, rx_v) = std::sync::mpsc::sync_channel(1);
                 let h = dispatch_handle.clone();
                 h.update(move |s, tx| {
@@ -380,25 +403,19 @@ fn run_daemon(show_on_start: bool) -> i32 {
                     let _ = tx_v.send(show_now);
                 });
                 match rx_v.recv_timeout(Duration::from_secs(2)) {
-                    Ok(true) => {
-                        dispatch_handle.open();
-                        dispatch_handle.focus();
-                    }
-                    Ok(false) => {
-                        dispatch_handle.hide();
-                    }
+                    Ok(true) => open_with_token(&dispatch_handle, activation_token),
+                    Ok(false) => dispatch_handle.hide(),
                     Err(_) => return IpcResponse::err("toggle timeout"),
                 }
                 IpcResponse::ok_msg("toggled")
             }
-            IpcRequest::Show => {
+            IpcRequest::Show { activation_token } => {
                 dispatch_handle.update(|s, tx| {
                     let fx = s.app.on_show(now_ms(), None);
                     s.emit_effects(fx, tx);
                     tx.focus("cliprune-root", true);
                 });
-                dispatch_handle.open();
-                dispatch_handle.focus();
+                open_with_token(&dispatch_handle, activation_token);
                 IpcResponse::ok_msg("shown")
             }
             IpcRequest::Hide => {
@@ -409,14 +426,13 @@ fn run_daemon(show_on_start: bool) -> i32 {
                 dispatch_handle.hide();
                 IpcResponse::ok_msg("hidden")
             }
-            IpcRequest::Stack => {
+            IpcRequest::Stack { activation_token } => {
                 dispatch_handle.update(|s, tx| {
                     let fx = s.app.on_show(now_ms(), Some(QueryTab::Stack));
                     s.emit_effects(fx, tx);
                     tx.focus("cliprune-root", true);
                 });
-                dispatch_handle.open();
-                dispatch_handle.focus();
+                open_with_token(&dispatch_handle, activation_token);
                 IpcResponse::ok_msg("stack shown")
             }
             IpcRequest::StackToggle => {
@@ -456,15 +472,14 @@ fn run_daemon(show_on_start: bool) -> i32 {
                 rx_r.recv_timeout(Duration::from_secs(3))
                     .unwrap_or_else(|_| IpcResponse::err("timeout"))
             }
-            IpcRequest::Settings => {
+            IpcRequest::Settings { activation_token } => {
                 dispatch_handle.update(|s, tx| {
                     s.app.settings_open = true;
                     let fx = s.app.on_show(now_ms(), None);
                     s.emit_effects(fx, tx);
                     tx.focus("cliprune-root", true);
                 });
-                dispatch_handle.open();
-                dispatch_handle.focus();
+                open_with_token(&dispatch_handle, activation_token);
                 IpcResponse::ok_msg("settings shown")
             }
             IpcRequest::PauseToggle => {
@@ -660,10 +675,28 @@ fn main() {
     let code = match args.first().map(String::as_str) {
         None => run_daemon(false),
         Some("daemon") => run_daemon(args.iter().any(|a| a == "--show")),
-        Some("toggle") => send_cli(&sock, IpcRequest::Toggle, true),
-        Some("show") => send_cli(&sock, IpcRequest::Show, true),
+        Some("toggle") => send_cli(
+            &sock,
+            IpcRequest::Toggle {
+                activation_token: env_activation_token(),
+            },
+            true,
+        ),
+        Some("show") => send_cli(
+            &sock,
+            IpcRequest::Show {
+                activation_token: env_activation_token(),
+            },
+            true,
+        ),
         Some("hide") => send_cli(&sock, IpcRequest::Hide, false),
-        Some("settings") => send_cli(&sock, IpcRequest::Settings, true),
+        Some("settings") => send_cli(
+            &sock,
+            IpcRequest::Settings {
+                activation_token: env_activation_token(),
+            },
+            true,
+        ),
         Some("pause") => send_cli(&sock, IpcRequest::Pause, false),
         Some("resume") => send_cli(&sock, IpcRequest::Resume, false),
         Some("status") => send_cli(&sock, IpcRequest::Status, false),
@@ -671,7 +704,13 @@ fn main() {
         Some("stack") => match args.get(1).map(String::as_str) {
             Some("toggle") => send_cli(&sock, IpcRequest::StackToggle, false),
             Some("next") => send_cli(&sock, IpcRequest::StackNext, false),
-            _ => send_cli(&sock, IpcRequest::Stack, true),
+            _ => send_cli(
+                &sock,
+                IpcRequest::Stack {
+                    activation_token: env_activation_token(),
+                },
+                true,
+            ),
         },
         Some(other) => {
             eprintln!(

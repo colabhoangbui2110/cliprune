@@ -58,12 +58,20 @@ pub fn start_tray(
         })
         .menu(build_menu(paused));
     Tray::new(spec, move |event| match event {
-        TrayEvent::Activate { .. } => on_cmd(IpcRequest::Toggle),
+        TrayEvent::Activate { token } => on_cmd(IpcRequest::Toggle {
+            activation_token: token,
+        }),
         TrayEvent::Menu(id) => match id.as_str() {
-            "toggle" => on_cmd(IpcRequest::Toggle),
-            "stack" => on_cmd(IpcRequest::Stack),
+            "toggle" => on_cmd(IpcRequest::Toggle {
+                activation_token: None,
+            }),
+            "stack" => on_cmd(IpcRequest::Stack {
+                activation_token: None,
+            }),
             "pause" => on_cmd(IpcRequest::PauseToggle),
-            "settings" => on_cmd(IpcRequest::Settings),
+            "settings" => on_cmd(IpcRequest::Settings {
+                activation_token: None,
+            }),
             "quit" => on_cmd(IpcRequest::Quit),
             _ => {}
         },

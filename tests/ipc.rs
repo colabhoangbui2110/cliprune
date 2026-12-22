@@ -41,7 +41,7 @@ fn round_trips_commands_and_enforces_0600_mode() {
     let server = IpcServer::bind(&sock, |ev| {
         if let ServerEvent::Command { req, reply } = ev {
             let msg = match req {
-                IpcRequest::Toggle => "toggled",
+                IpcRequest::Toggle { .. } => "toggled",
                 IpcRequest::Status => "running",
                 IpcRequest::StackNext => "popped",
                 _ => "other",
@@ -59,7 +59,15 @@ fn round_trips_commands_and_enforces_0600_mode() {
     assert_eq!(mode, 0o600);
 
     assert_eq!(
-        send_request(&sock, &IpcRequest::Toggle).unwrap().message.as_deref(),
+        send_request(
+            &sock,
+            &IpcRequest::Toggle {
+                activation_token: Some("tok-123".into())
+            }
+        )
+        .unwrap()
+        .message
+        .as_deref(),
         Some("toggled")
     );
     assert_eq!(

@@ -44,13 +44,25 @@ impl From<io::Error> for IpcError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "kebab-case")]
 pub enum IpcRequest {
-    Toggle,
-    Show,
+    Toggle {
+        #[serde(default)]
+        activation_token: Option<String>,
+    },
+    Show {
+        #[serde(default)]
+        activation_token: Option<String>,
+    },
     Hide,
-    Stack,
+    Stack {
+        #[serde(default)]
+        activation_token: Option<String>,
+    },
     StackToggle,
     StackNext,
-    Settings,
+    Settings {
+        #[serde(default)]
+        activation_token: Option<String>,
+    },
     Pause,
     Resume,
     PauseToggle,
