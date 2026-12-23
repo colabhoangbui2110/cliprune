@@ -2,6 +2,8 @@
 
 Trình quản lý clipboard native cho Linux, render bằng GPU và lấy cảm hứng từ [Paste](https://pasteapp.io/), xây dựng bằng **Rust** và [`anomalyco/rune`](https://github.com/anomalyco/rune).
 
+![ClipRune — Bottom Strip](docs/screenshots/bottom-strip-dark.png)
+
 ## Tính năng chính
 
 - **3 bố cục chuyển trực tiếp trong Settings (`Ctrl+,` / `Ctrl+K`):**
@@ -15,6 +17,28 @@ Trình quản lý clipboard native cho Linux, render bằng GPU và lấy cảm 
 - **Lịch sử cục bộ bảo mật (SQLite WAL):** lưu tại `~/.local/share/cliprune/` (thư mục `0700`, DB và ảnh `0600`), tự khử trùng lặp theo SHA-256, gắn metadata ứng dụng nguồn (`Nguồn: <app>`), hỗ trợ rich text HTML (`Enter`) / plain text (`Shift+Enter`), ảnh PNG (tối đa 5 MB), màu sắc và danh sách file URI.
 - **Pinboards & Paste Stack:** ghim mục quan trọng (không bị xóa khi dọn lịch sử) và xếp hàng dán tuần tự FIFO (có chế độ tự gom copy mới).
 - **Daemon nền, System Tray & Tự khởi động cùng máy:** giao tiếp tức thì qua Unix socket `$XDG_RUNTIME_DIR/cliprune.sock` (`0600`), bật autostart bằng `cliprune autostart on` hoặc ngay trong Settings.
+
+---
+
+## Giao diện sản phẩm
+
+### Spotlight — Danh sách + xem trước trực tiếp
+![ClipRune — Spotlight](docs/screenshots/spotlight.png)
+
+### Floating Dock + Quick Look (`Space`)
+![ClipRune — Floating Dock với Quick Look](docs/screenshots/floating-dock-quicklook.png)
+
+### Floating Dock dạng Sidebar dọc (Trái / Phải)
+![ClipRune — Floating Dock Sidebar dọc](docs/screenshots/floating-dock-sidebar.png)
+
+### Bộ lọc nâng cao (`Ctrl+L`) & Lọc Secret
+![ClipRune — Bộ lọc nâng cao](docs/screenshots/filter-panel.png)
+
+### Chọn nhiều thẻ & Copy gộp (`Ctrl+M`)
+![ClipRune — Chọn nhiều thẻ và copy gộp](docs/screenshots/multi-select.png)
+
+### Cài đặt — 3 bố cục, Dock 4 cạnh, Auto-mask & Autostart
+![ClipRune — Settings](docs/screenshots/settings.png)
 
 ---
 
