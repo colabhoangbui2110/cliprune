@@ -470,3 +470,61 @@ fn filter_quick_secret_and_filter_modal_controls_work() {
         })
     ));
 }
+
+#[test]
+fn settings_shortcut_presets_and_custom_input_work() {
+    use cliprune::shortcut::parse_to_gsettings_binding;
+    use std::sync::{Arc, Mutex};
+
+    let (_tmp, mut model) = make_model("shortcut-ui");
+    let calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let calls_cb = Arc::clone(&calls);
+    model.shortcut_apply = Some(Arc::new(move |raw| {
+        calls_cb.lock().unwrap().push(raw.to_string());
+        parse_to_gsettings_binding(raw)
+    }));
+
+    let env = Env { system_dark: true, scale: 1.0 };
+    let mut rt = Runtime::new(model, view, (1060.0, 640.0), env);
+    rt.frame(0.0);
+
+    rt.click("settings-btn");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("settings-modal").is_some());
+
+    rt.click("shortcut-preset-ctrl-alt-v");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.shortcut_binding, "<Control><Alt>v");
+    assert_eq!(rt.state.shortcut_edit.text, "Ctrl+Alt+V");
+
+    rt.click("shortcut-preset-alt-v");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.shortcut_binding, "<Alt>v");
+    assert_eq!(rt.state.shortcut_edit.text, "Alt+V");
+
+    rt.update(|s, _| s.shortcut_edit.replace_text("Super+Shift+H"));
+    rt.frame(1.0 / 60.0);
+    rt.click("shortcut-apply-btn");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.shortcut_binding, "<Super><Shift>h");
+    assert_eq!(rt.state.shortcut_edit.text, "Super+Shift+H");
+
+    // Invalid bare key keeps previous binding and surfaces error toast.
+    rt.update(|s, _| s.shortcut_edit.replace_text("v"));
+    rt.frame(1.0 / 60.0);
+    rt.click("shortcut-apply-btn");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.shortcut_binding, "<Super><Shift>h");
+    assert!(
+        rt.state
+            .app
+            .toast
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("Lỗi phím tắt"))
+    );
+
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec!["<Control><Alt>v", "<Alt>v", "Super+Shift+H", "v"]
+    );
+}

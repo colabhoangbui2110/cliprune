@@ -13,6 +13,9 @@ use crate::classify::{
     ClipKind, format_bytes, is_sensitive_text, mask_sensitive_text, parse_color_rgba,
     parse_file_uris, sha256_hex, source_display_name, truncate_chars,
 };
+use crate::shortcut::{
+    DEFAULT_BINDING, PRESET_BINDINGS, format_binding_display, parse_to_gsettings_binding,
+};
 use crate::state::{ActionKey, AppState, UiEffect};
 use crate::store::{
     AutoPasteMode, Clip, DockEdge, LayoutKind, NewClip, QueryTab, SecretFilter, ThemeMode,
@@ -39,6 +42,9 @@ pub struct UiModel {
     pub autostart_enabled: bool,
     pub autostart_toggle: Option<Arc<dyn Fn(bool) -> Result<bool, String> + Send + Sync>>,
     pub shortcut_cmd: String,
+    pub shortcut_binding: String,
+    pub shortcut_edit: TextEdit,
+    pub shortcut_apply: Option<Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>>,
     pub last_error: Option<String>,
     pub ydotool_status: String,
 }
@@ -88,6 +94,8 @@ impl UiModel {
         };
         let search_edit = TextEdit::new(&app.search);
         let pinboard_edit = TextEdit::new("");
+        let shortcut_binding = DEFAULT_BINDING.to_string();
+        let shortcut_edit = TextEdit::new(&format_binding_display(&shortcut_binding));
         Self {
             app,
             search_edit,
@@ -102,8 +110,42 @@ impl UiModel {
             autostart_enabled: false,
             autostart_toggle: None,
             shortcut_cmd,
+            shortcut_binding,
+            shortcut_edit,
+            shortcut_apply: None,
             last_error: None,
             ydotool_status,
+        }
+    }
+
+    pub fn set_shortcut_binding(&mut self, binding: String) {
+        self.shortcut_edit
+            .replace_text(&format_binding_display(&binding));
+        self.shortcut_binding = binding;
+    }
+
+    pub fn apply_shortcut_input(&mut self, raw: &str, now: i64) {
+        let result = if let Some(ref apply_fn) = self.shortcut_apply {
+            apply_fn(raw)
+        } else {
+            parse_to_gsettings_binding(raw)
+        };
+        match result {
+            Ok(canonical) => {
+                let display = format_binding_display(&canonical);
+                self.set_shortcut_binding(canonical.clone());
+                let msg = if canonical.eq_ignore_ascii_case("<Control>v")
+                    && self.app.settings.auto_paste == AutoPasteMode::Ydotool
+                {
+                    format!("Đã đổi sang {display} (lưu ý: dễ xung đột Auto-paste!)")
+                } else {
+                    format!("Đã đổi phím mở nhanh thành {display}")
+                };
+                self.app.set_toast(msg, now);
+            }
+            Err(err) => {
+                self.app.set_toast(format!("Lỗi phím tắt: {err}"), now);
+            }
         }
     }
 
@@ -2347,6 +2389,63 @@ fn settings_modal(s: &UiModel, p: Palette) -> El {
                 .child(auto_paste_row),
         )
         .child(
+            col()
+                .gap(6.0)
+                .child(
+                    row()
+                        .justify_between()
+                        .center_y()
+                        .child(
+                            text("Phím tắt mở nhanh")
+                                .font(TextStyle::new(12.5, 600.0))
+                                .color(p.muted),
+                        )
+                        .child(row().gap(6.0).children(PRESET_BINDINGS.iter().map(
+                            |(id, label, binding)| {
+                                let binding_owned = (*binding).to_string();
+                                pill_button(
+                                    format!("shortcut-preset-{id}"),
+                                    *label,
+                                    s.shortcut_binding.eq_ignore_ascii_case(binding),
+                                    p.accent,
+                                    p,
+                                )
+                                .on_press(move |m: &mut UiModel| {
+                                    m.apply_shortcut_input(&binding_owned, now_ms());
+                                })
+                            },
+                        ))),
+                )
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            text_input(&s.shortcut_edit, TextStyle::new(11.5, 400.0))
+                                .key("shortcut-binding-input")
+                                .label("Global shortcut binding")
+                                .placeholder("Tùy chỉnh (vd: Alt+V, Ctrl+Alt+C)...", p.muted)
+                                .color(p.text)
+                                .grow(1.0)
+                                .h(30.0)
+                                .px(9.0)
+                                .py(6.0)
+                                .radius(radius::SM)
+                                .fill(p.card_alt)
+                                .border(1.0, p.border)
+                                .on_edit(|m: &mut UiModel| &mut m.shortcut_edit),
+                        )
+                        .child(
+                            action_btn("shortcut-apply-btn", "Áp dụng", p, false).on_press(
+                                |m: &mut UiModel| {
+                                    let raw = m.shortcut_edit.text.clone();
+                                    m.apply_shortcut_input(&raw, now_ms());
+                                },
+                            ),
+                        ),
+                ),
+        )
+        .child(
             row()
                 .w_full()
                 .gap(16.0)
@@ -2500,7 +2599,7 @@ fn settings_modal(s: &UiModel, p: Palette) -> El {
         .key("settings-modal")
         .w(640.0)
         .h_full()
-        .max_h(532.0)
+        .max_h(576.0)
         .padding(16.0)
         .gap(12.0)
         .radius(16.0)

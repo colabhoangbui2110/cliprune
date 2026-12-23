@@ -8,6 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 use cliprune::autostart;
+use cliprune::shortcut;
 use cliprune::classify::ClipKind;
 use cliprune::clipboard::{
     IngestPayload, SELF_COPY_SUPPRESS_MS, SelfCopyGuard, build_new_clip_from_ingest,
@@ -229,7 +230,14 @@ fn run_daemon(show_on_start: bool) -> i32 {
     let ipc_slot: Arc<Mutex<Option<Arc<IpcServer>>>> = Arc::new(Mutex::new(Some(Arc::clone(&server))));
 
     let autostart_dir = autostart::default_autostart_dir();
-    let mut model = UiModel::new(app_state, shortcut_command());
+    let toggle_cmd = shortcut_command();
+    let mut model = UiModel::new(app_state, toggle_cmd.clone());
+    if let Some(binding) = shortcut::read_gnome_binding() {
+        model.set_shortcut_binding(binding);
+    }
+    model.shortcut_apply = Some(Arc::new(move |raw: &str| {
+        shortcut::apply_gnome_binding(raw, &toggle_cmd)
+    }));
     model.autostart_enabled = autostart::is_enabled(&autostart_dir);
     let autostart_dir_cb = autostart_dir.clone();
     model.autostart_toggle = Some(Arc::new(move |enable: bool| {
