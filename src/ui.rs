@@ -539,7 +539,10 @@ fn card_body_preview(s: &UiModel, clip: &Clip, p: Palette, compact: bool) -> El 
             let img_opt = clip.image_path.as_deref().and_then(|rel| s.load_image(rel));
             let mut box_el = el()
                 .w_full()
+                .h_full()
                 .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
                 .radius(radius::SM)
                 .clip_rounded(radius::SM)
                 .fill(p.card_alt)
@@ -554,7 +557,12 @@ fn card_body_preview(s: &UiModel, clip: &Clip, p: Palette, compact: bool) -> El 
                         .color(p.muted),
                 );
             }
-            col().w_full().grow(1.0).child(box_el)
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .child(box_el)
         }
         ClipKind::File => {
             let names = parse_file_uris(clip.text_content.as_deref().unwrap_or(""));
@@ -1416,6 +1424,8 @@ fn clip_card(s: &UiModel, idx: usize, clip: &Clip, p: Palette, mode: CardMode, n
     let mut body = col()
         .w_full()
         .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
         .px(10.0)
         .py(7.0)
         .gap(5.0)
@@ -1675,8 +1685,12 @@ fn preview_pane(s: &UiModel, p: Palette, now: i64, is_quick_look: bool) -> El {
     let full_body: El = match clip.kind {
         ClipKind::Image => {
             let mut box_el = el()
+                .key("preview-image-box")
                 .w_full()
+                .h_full()
                 .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
                 .radius(radius::MD)
                 .clip_rounded(radius::MD)
                 .fill(p.card_alt)
@@ -1716,6 +1730,8 @@ fn preview_pane(s: &UiModel, p: Palette, now: i64, is_quick_look: bool) -> El {
         ClipKind::Code => col()
             .grow(1.0)
             .w_full()
+            .min_w(0.0)
+            .min_h(0.0)
             .scroll(ScrollSpec::default())
             .child(
                 text(display_text)
@@ -1726,6 +1742,8 @@ fn preview_pane(s: &UiModel, p: Palette, now: i64, is_quick_look: bool) -> El {
         _ => col()
             .grow(1.0)
             .w_full()
+            .min_w(0.0)
+            .min_h(0.0)
             .scroll(ScrollSpec::default())
             .child(
                 text(display_text)
@@ -1736,10 +1754,14 @@ fn preview_pane(s: &UiModel, p: Palette, now: i64, is_quick_look: bool) -> El {
     };
 
     let body_frame = col()
+        .key("preview-body-frame")
         .w_full()
         .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
         .padding(if is_quick_look { 10.0 } else { 12.0 })
         .radius(radius::MD)
+        .clip_rounded(radius::MD)
         .fill(p.card)
         .border(1.0, p.border)
         .child(full_body);
@@ -1904,8 +1926,12 @@ fn preview_pane(s: &UiModel, p: Palette, now: i64, is_quick_look: bool) -> El {
     }
 
     col()
+        .key("preview-pane")
+        .w_full()
         .grow(1.0)
         .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
         .fill(p.card_alt)
         .px(14.0)
         .py(if is_quick_look { 10.0 } else { 12.0 })
@@ -2110,10 +2136,13 @@ fn layout_spotlight(s: &UiModel, p: Palette, now: i64) -> El {
             row()
                 .w_full()
                 .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
                 .child(
                     col()
                         .w(380.0)
                         .h_full()
+                        .min_h(0.0)
                         .border_sides([0.0, 1.0, 0.0, 0.0], p.border)
                         .child(list_col),
                 )
@@ -2151,6 +2180,8 @@ fn quick_look_drawer(
     let inner = preview_pane(s, p, now, true);
     let mut drawer = col()
         .key("quick-look-drawer")
+        .min_w(0.0)
+        .min_h(0.0)
         .radius(radius::LG)
         .clip_rounded(radius::LG)
         .border(1.0, p.accent)
@@ -2358,6 +2389,8 @@ fn layout_floating_dock(s: &UiModel, p: Palette, now: i64) -> El {
                 .key("dock-scroll")
                 .w_full()
                 .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
                 .gap(8.0)
                 .px(4.0)
                 .py(4.0)
@@ -2375,6 +2408,7 @@ fn layout_floating_dock(s: &UiModel, p: Palette, now: i64) -> El {
 
         let mut dock = col()
             .h_full()
+            .min_h(0.0)
             .px(12.0)
             .py(10.0)
             .gap(8.0)
@@ -2437,6 +2471,7 @@ fn layout_floating_dock(s: &UiModel, p: Palette, now: i64) -> El {
             .key("dock-scroll")
             .w_full()
             .grow(1.0)
+            .min_h(0.0)
             .gap(10.0)
             .px(4.0)
             .py(6.0)
@@ -2458,6 +2493,8 @@ fn layout_floating_dock(s: &UiModel, p: Palette, now: i64) -> El {
     let dock = col()
         .w_full()
         .grow(dock_grow)
+        .min_w(0.0)
+        .min_h(0.0)
         .px(14.0)
         .py(8.0)
         .gap(6.0)

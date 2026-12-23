@@ -959,3 +959,237 @@ fn fast_nav_tab_jump_toggles_and_modal_enter_submit_work_in_runtime() {
     assert!(!rt.state.app.settings_open);
     assert!(captured.lock().unwrap().contains(&UiEffect::FocusRoot));
 }
+
+fn png_crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xffff_ffff;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn png_adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in data {
+        a = (a + u32::from(byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    (b << 16) | a
+}
+
+fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
+    out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(body);
+    let crc = png_crc32(&out[start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+fn solid_png(width: u32, height: u32) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(height as usize * (width as usize + 1));
+    for _ in 0..height {
+        raw.push(0); // filter type None
+        raw.resize(raw.len() + width as usize, 0x88);
+    }
+    let mut zlib = Vec::with_capacity(raw.len() + 64);
+    zlib.extend_from_slice(&[0x78, 0x01]);
+    let chunks: Vec<&[u8]> = raw.chunks(65_535).collect();
+    for (i, c) in chunks.iter().enumerate() {
+        let is_last = i + 1 == chunks.len();
+        zlib.push(u8::from(is_last));
+        let len = c.len() as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(c);
+    }
+    zlib.extend_from_slice(&png_adler32(&raw).to_be_bytes());
+
+    let mut out = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 0, 0, 0, 0]);
+    png_chunk(&mut out, b"IHDR", &ihdr);
+    png_chunk(&mut out, b"IDAT", &zlib);
+    png_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+fn rect_of(rt: &Runtime<UiModel>, key: &str) -> [f32; 4] {
+    rt.elements()
+        .into_iter()
+        .find(|el| el.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing element '{key}'"))
+        .rect
+}
+
+fn assert_inside(inner: [f32; 4], outer: [f32; 4], label: &str) {
+    let eps = 1.5;
+    assert!(
+        inner[0] >= outer[0] - eps
+            && inner[1] >= outer[1] - eps
+            && inner[0] + inner[2] <= outer[0] + outer[2] + eps
+            && inner[1] + inner[3] <= outer[1] + outer[3] + eps,
+        "{label} ({inner:?}) escaped container ({outer:?})"
+    );
+}
+
+#[test]
+fn large_and_odd_aspect_images_do_not_break_quick_look_or_card_layout() {
+    use rune::ImageCache;
+    use std::sync::Arc;
+
+    let (_tmp, mut model) = make_model("img-aspect-ql");
+    model.image_cache = Some(ImageCache::new(Arc::new(|| {})));
+
+    let specs = [
+        ("tall", 200u32, 900u32, 300i64),
+        ("square", 900u32, 900u32, 200i64),
+        ("wide", 1200u32, 200u32, 100i64),
+    ];
+    for (name, w, h, ts) in specs {
+        let bytes = solid_png(w, h);
+        model
+            .app
+            .on_ingest(
+                NewClip {
+                    hash: sha256_hex(name.as_bytes()),
+                    kind: ClipKind::Image,
+                    text_content: None,
+                    html_content: None,
+                    image_bytes: Some(bytes),
+                    image_width: Some(w),
+                    image_height: Some(h),
+                    source_app: Some("Screenshot".into()),
+                    source_app_id: None,
+                    preview_meta: format!("PNG · {w}×{h}"),
+                    copied_at: ts,
+                },
+                ts,
+            )
+            .unwrap();
+    }
+    let rels: Vec<String> = model
+        .app
+        .clips
+        .iter()
+        .filter_map(|c| c.image_path.clone())
+        .collect();
+    assert_eq!(rels.len(), 3);
+    for rel in &rels {
+        let img = model.load_image(rel).expect("image load handle");
+        img.wait().expect("decoded synthetic PNG");
+    }
+
+    // Bottom Strip: cards stay bounded and Quick Look stays strictly inside 780x266.
+    let env = Env { system_dark: true, scale: 1.0 };
+    let mut rt = Runtime::new(model, view, (1920.0, 368.0), env);
+    rt.frame(0.0);
+    let card0 = rect_of(&rt, "clip-card-0");
+    // Selected card uses a 1.015x lift scale (232 * 1.015 = 235.48).
+    assert!(card0[3] <= 236.0, "clip-card-0 overflowed: {card0:?}");
+    assert_inside(rect_of(&rt, "card-delete-0"), card0, "card-delete-0");
+
+    rt.update(|_, tx| tx.focus("cliprune-root", true));
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent::from(Key::Text(" ".into())));
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+
+    for idx in 0..3 {
+        rt.update(|s, _| s.app.selected_index = idx);
+        rt.frame(1.0 / 60.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+
+        let drawer = rect_of(&rt, "quick-look-drawer");
+        let close = rect_of(&rt, "quick-look-close");
+        let body = rect_of(&rt, "preview-body-frame");
+        let img_box = rect_of(&rt, "preview-image-box");
+        let copy = rect_of(&rt, "preview-copy");
+        let del = rect_of(&rt, "preview-delete");
+
+        assert_inside(drawer, [0.0, 0.0, 1920.0, 368.0], "strip drawer");
+        assert!((drawer[2] - 780.0).abs() <= 1.0, "drawer width: {drawer:?}");
+        assert!((drawer[3] - 266.0).abs() <= 1.0, "drawer height: {drawer:?}");
+        assert_inside(close, drawer, "quick-look-close");
+        assert_inside(copy, drawer, "preview-copy");
+        assert_inside(del, drawer, "preview-delete");
+        assert_inside(img_box, body, "preview-image-box");
+        assert!(
+            close[1] + close[3] <= body[1] + 1.5,
+            "header {close:?} overlaps body {body:?}"
+        );
+        assert!(
+            body[1] + body[3] <= copy[1] + 1.5,
+            "body {body:?} overlaps actions {copy:?}"
+        );
+        assert!(
+            img_box[2] > 40.0 && img_box[3] > 40.0,
+            "preview-image-box collapsed: {img_box:?}"
+        );
+    }
+
+    // Floating Dock horizontal (Bottom and Top) with tall 200x900 image.
+    for edge in [DockEdge::Bottom, DockEdge::Top] {
+        rt.update(|s, _| {
+            s.app.set_layout(LayoutKind::FloatingDock);
+            s.app.set_dock_edge(edge);
+            s.app.selected_index = 0;
+            s.app.quick_look = true;
+        });
+        rt.set_viewport((1240.0, 660.0), 1.0);
+        rt.frame(1.0 / 60.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+
+        let vp = [0.0, 0.0, 1240.0, 660.0];
+        let drawer = rect_of(&rt, "quick-look-drawer");
+        let copy = rect_of(&rt, "preview-copy");
+        let scroll = rect_of(&rt, "dock-scroll");
+        let card = rect_of(&rt, "clip-card-0");
+        let img_box = rect_of(&rt, "preview-image-box");
+
+        assert_inside(drawer, vp, &format!("dock {edge:?} drawer"));
+        assert_inside(copy, drawer, &format!("dock {edge:?} preview-copy"));
+        assert_inside(scroll, vp, &format!("dock {edge:?} dock-scroll"));
+        assert_inside(card, vp, &format!("dock {edge:?} clip-card-0"));
+        assert!(
+            img_box[2] > 40.0 && img_box[3] > 40.0,
+            "dock {edge:?} image box collapsed: {img_box:?}"
+        );
+    }
+
+    // Spotlight with tall 200x900 image.
+    rt.update(|s, _| {
+        s.app.set_layout(LayoutKind::Spotlight);
+        s.app.quick_look = false;
+        s.app.selected_index = 0;
+    });
+    rt.set_viewport((1060.0, 640.0), 1.0);
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+
+    let vp = [0.0, 0.0, 1060.0, 640.0];
+    let pane = rect_of(&rt, "preview-pane");
+    let body = rect_of(&rt, "preview-body-frame");
+    let img_box = rect_of(&rt, "preview-image-box");
+    let copy = rect_of(&rt, "preview-copy");
+    assert_inside(pane, vp, "spotlight preview-pane");
+    assert_inside(img_box, body, "spotlight preview-image-box");
+    assert_inside(copy, pane, "spotlight preview-copy");
+    assert!(
+        img_box[2] > 40.0 && img_box[3] > 40.0,
+        "spotlight image box collapsed: {img_box:?}"
+    );
+}
