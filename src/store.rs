@@ -185,6 +185,7 @@ pub struct Settings {
     pub max_history: usize,
     pub auto_paste: AutoPasteMode,
     pub auto_mask: bool,
+    pub auto_update: bool,
     pub paused: bool,
 }
 
@@ -197,6 +198,7 @@ impl Default for Settings {
             max_history: 500,
             auto_paste: AutoPasteMode::Off,
             auto_mask: true,
+            auto_update: false,
             paused: false,
         }
     }
@@ -1102,6 +1104,9 @@ impl Store {
         if let Some(v) = self.get_setting_raw("auto_mask")? {
             s.auto_mask = !(v == "false" || v == "0");
         }
+        if let Some(v) = self.get_setting_raw("auto_update")? {
+            s.auto_update = v == "true" || v == "1";
+        }
         if let Some(v) = self.get_setting_raw("paused")? {
             s.paused = v == "true" || v == "1";
         }
@@ -1115,6 +1120,10 @@ impl Store {
         self.set_setting_raw("max_history", &settings.max_history.to_string())?;
         self.set_setting_raw("auto_paste", settings.auto_paste.as_str())?;
         self.set_setting_raw("auto_mask", if settings.auto_mask { "true" } else { "false" })?;
+        self.set_setting_raw(
+            "auto_update",
+            if settings.auto_update { "true" } else { "false" },
+        )?;
         self.set_setting_raw("paused", if settings.paused { "true" } else { "false" })?;
         Ok(())
     }

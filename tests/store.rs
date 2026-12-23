@@ -240,6 +240,7 @@ fn stack_handles_duplicates_edges_and_empty_pop() {
 fn settings_round_trip() {
     let tmp = TempDir::new("settings");
     let store = Store::open(&tmp.0).unwrap();
+    assert!(!store.load_settings().unwrap().auto_update);
     let custom = Settings {
         layout: LayoutKind::FloatingDock,
         dock_edge: DockEdge::Right,
@@ -247,6 +248,7 @@ fn settings_round_trip() {
         max_history: 1000,
         auto_paste: AutoPasteMode::Ydotool,
         auto_mask: false,
+        auto_update: true,
         paused: true,
     };
     store.save_settings(&custom).unwrap();

@@ -451,6 +451,11 @@ impl AppState {
         let _ = self.store.save_settings(&self.settings);
     }
 
+    pub fn set_auto_update(&mut self, enabled: bool) {
+        self.settings.auto_update = enabled;
+        let _ = self.store.save_settings(&self.settings);
+    }
+
     pub fn toggle_multi_select(&mut self, clip_id: i64, now_ms: i64) {
         if let Some(pos) = self.selected_clip_ids.iter().position(|&id| id == clip_id) {
             self.selected_clip_ids.remove(pos);

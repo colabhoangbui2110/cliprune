@@ -206,6 +206,113 @@ fn dispatch_auto_paste(
     }
 }
 
+fn spawn_apply_update(
+    h: rune::AppHandle<UiModel>,
+    info: UpdateInfo,
+    exe: PathBuf,
+    ext: PathBuf,
+    busy: Arc<AtomicBool>,
+    restart: Arc<AtomicBool>,
+    wait_until_hidden: bool,
+) {
+    thread::spawn(move || {
+        let ver = info.latest_version.clone();
+        let stage_h = h.clone();
+        let stage_ver = ver.clone();
+        let res = updater::apply_update(&info, &exe, &ext, updater::DEFAULT_REPO, |stage| {
+            let stage_s = stage.to_string();
+            let v = stage_ver.clone();
+            stage_h.update(move |s, _| {
+                s.app.update_status = UpdateStatus::Applying {
+                    version: v,
+                    stage: stage_s,
+                };
+            });
+        });
+        match res {
+            Ok(outcome) => {
+                if wait_until_hidden {
+                    let wait_ver = outcome.version.clone();
+                    h.update(move |s, _| {
+                        s.app.update_status = UpdateStatus::Applying {
+                            version: wait_ver,
+                            stage: "Đã tải xong, chờ ẩn cửa sổ để áp dụng...".to_string(),
+                        };
+                    });
+                    let mut ready_to_restart = false;
+                    for _ in 0..120 {
+                        let (tx_vis, rx_vis) = std::sync::mpsc::sync_channel(1);
+                        let chk_h = h.clone();
+                        chk_h.update(move |s, _| {
+                            let _ = tx_vis.send(s.app.visible || s.app.has_open_modal());
+                        });
+                        if !rx_vis.recv_timeout(Duration::from_secs(2)).unwrap_or(true) {
+                            ready_to_restart = true;
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(500));
+                    }
+                    if !ready_to_restart {
+                        let deferred_ver = outcome.version.clone();
+                        h.update(move |s, _| {
+                            let now = now_ms();
+                            s.app.update_status = UpdateStatus::Applying {
+                                version: deferred_ver.clone(),
+                                stage: "Sẽ áp dụng khi khởi động lại".to_string(),
+                            };
+                            s.app.set_toast(
+                                format!("Đã cập nhật v{deferred_ver} — sẽ áp dụng khi khởi động lại"),
+                                now,
+                            );
+                        });
+                        busy.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                }
+                restart.store(true, Ordering::SeqCst);
+                let quit_h = h.clone();
+                h.update(move |s, _| {
+                    let now = now_ms();
+                    s.app.update_status = UpdateStatus::Restarting {
+                        version: outcome.version.clone(),
+                        method: outcome.method,
+                        extension_changed: outcome.extension_updated,
+                    };
+                    let toast = if outcome.extension_updated {
+                        format!(
+                            "Đã cập nhật v{} — đăng xuất/đăng nhập lại để tải extension mới",
+                            outcome.version
+                        )
+                    } else if outcome.extension_symlink_skipped {
+                        format!(
+                            "Đã cập nhật v{} ({}) — extension symlink được giữ nguyên",
+                            outcome.version,
+                            outcome.method.label()
+                        )
+                    } else {
+                        format!(
+                            "Đã cập nhật v{} ({}) — đang khởi động lại...",
+                            outcome.version,
+                            outcome.method.label()
+                        )
+                    };
+                    s.app.set_toast(toast, now);
+                });
+                thread::sleep(Duration::from_millis(400));
+                quit_h.quit();
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                h.update(move |s, _| {
+                    s.app.update_status = UpdateStatus::Error(msg.clone());
+                    s.app.set_toast(format!("Cập nhật thất bại: {msg}"), now_ms());
+                });
+            }
+        }
+        busy.store(false, Ordering::SeqCst);
+    });
+}
+
 fn run_daemon(show_on_start: bool) -> i32 {
     let sock_path = default_socket_path();
     let temp_dir = default_temp_image_dir();
@@ -396,74 +503,32 @@ fn run_daemon(show_on_start: bool) -> i32 {
         {
             return;
         }
-        let h = app_handle_upd.clone();
-        let exe = app_exe.clone();
-        let ext = app_ext.clone();
-        let busy = Arc::clone(&app_busy);
-        let restart = Arc::clone(&app_restart);
-        thread::spawn(move || {
-            let ver = info.latest_version.clone();
-            let stage_h = h.clone();
-            let stage_ver = ver.clone();
-            let res = updater::apply_update(&info, &exe, &ext, updater::DEFAULT_REPO, |stage| {
-                let stage_s = stage.to_string();
-                let v = stage_ver.clone();
-                stage_h.update(move |s, _| {
-                    s.app.update_status = UpdateStatus::Applying {
-                        version: v,
-                        stage: stage_s,
-                    };
-                });
+        spawn_apply_update(
+            app_handle_upd.clone(),
+            info,
+            app_exe.clone(),
+            app_ext.clone(),
+            Arc::clone(&app_busy),
+            Arc::clone(&app_restart),
+            false,
+        );
+    });
+
+    let url_handle = handle.clone();
+    let open_url_cb: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |url| {
+        if let Err(err) = updater::open_changelog_url(&url, updater::DEFAULT_REPO) {
+            let msg = err.to_string();
+            url_handle.update(move |s, _| {
+                s.app
+                    .set_toast(format!("Không mở được changelog: {msg}"), now_ms());
             });
-            match res {
-                Ok(outcome) => {
-                    restart.store(true, Ordering::SeqCst);
-                    let quit_h = h.clone();
-                    h.update(move |s, _| {
-                        let now = now_ms();
-                        s.app.update_status = UpdateStatus::Restarting {
-                            version: outcome.version.clone(),
-                            method: outcome.method,
-                            extension_changed: outcome.extension_updated,
-                        };
-                        let toast = if outcome.extension_updated {
-                            format!(
-                                "Đã cập nhật v{} — đăng xuất/đăng nhập lại để tải extension mới",
-                                outcome.version
-                            )
-                        } else if outcome.extension_symlink_skipped {
-                            format!(
-                                "Đã cập nhật v{} ({}) — extension symlink được giữ nguyên",
-                                outcome.version,
-                                outcome.method.label()
-                            )
-                        } else {
-                            format!(
-                                "Đã cập nhật v{} ({}) — đang khởi động lại...",
-                                outcome.version,
-                                outcome.method.label()
-                            )
-                        };
-                        s.app.set_toast(toast, now);
-                    });
-                    thread::sleep(Duration::from_millis(400));
-                    quit_h.quit();
-                }
-                Err(err) => {
-                    let msg = err.to_string();
-                    h.update(move |s, _| {
-                        s.app.update_status = UpdateStatus::Error(msg.clone());
-                        s.app.set_toast(format!("Cập nhật thất bại: {msg}"), now_ms());
-                    });
-                }
-            }
-            busy.store(false, Ordering::SeqCst);
-        });
+        }
     });
 
     handle.update(move |s, _| {
         s.update_check = Some(update_check_cb);
         s.update_apply = Some(update_apply_cb);
+        s.open_url = Some(open_url_cb);
     });
 
     // Silent periodic background update check (15s after startup, then every 6h).
@@ -471,10 +536,11 @@ fn run_daemon(show_on_start: bool) -> i32 {
     let bg_exe = exe_path.clone();
     let bg_ext = ext_dir.clone();
     let bg_busy = Arc::clone(&update_in_flight);
+    let bg_restart = Arc::clone(&restart_requested);
     thread::spawn(move || {
         thread::sleep(Duration::from_secs(15));
         loop {
-            let (tx_skip, rx_skip) = std::sync::mpsc::sync_channel(1);
+            let (tx_state, rx_state) = std::sync::mpsc::sync_channel(1);
             let h_chk = bg_handle.clone();
             h_chk.update(move |s, _| {
                 let already = matches!(
@@ -483,25 +549,43 @@ fn run_daemon(show_on_start: bool) -> i32 {
                         | UpdateStatus::Applying { .. }
                         | UpdateStatus::Restarting { .. }
                 );
-                let _ = tx_skip.send(already);
+                let _ = tx_state.send((already, s.app.settings.auto_update));
             });
-            let skip = rx_skip.recv_timeout(Duration::from_secs(2)).unwrap_or(false);
+            let (skip, auto_update) = rx_state
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap_or((false, false));
             if !skip
                 && bg_busy
                     .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                     .is_ok()
             {
+                let mut handed_off = false;
                 if let Ok(Some(info)) =
                     updater::check_for_update(&bg_exe, &bg_ext, updater::DEFAULT_REPO)
                 {
-                    let ver = info.latest_version.clone();
-                    let method = info.method.label();
-                    bg_handle.update(move |s, _| {
-                        s.app.update_status = UpdateStatus::Available(info);
-                        s.app.set_toast(format!("Có bản mới v{ver} ({method})"), now_ms());
-                    });
+                    if auto_update {
+                        handed_off = true;
+                        spawn_apply_update(
+                            bg_handle.clone(),
+                            info,
+                            bg_exe.clone(),
+                            bg_ext.clone(),
+                            Arc::clone(&bg_busy),
+                            Arc::clone(&bg_restart),
+                            true,
+                        );
+                    } else {
+                        let ver = info.latest_version.clone();
+                        let method = info.method.label();
+                        bg_handle.update(move |s, _| {
+                            s.app.update_status = UpdateStatus::Available(info);
+                            s.app.set_toast(format!("Có bản mới v{ver} ({method})"), now_ms());
+                        });
+                    }
                 }
-                bg_busy.store(false, Ordering::SeqCst);
+                if !handed_off {
+                    bg_busy.store(false, Ordering::SeqCst);
+                }
             }
             thread::sleep(Duration::from_millis(updater::CHECK_INTERVAL_MS as u64));
         }

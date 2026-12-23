@@ -6,9 +6,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use cliprune::classify::sha256_hex;
 use cliprune::updater::{
-    DEFAULT_REPO, ExtensionEntry, PatchEntry, TarballEntry, UpdateManifest, UpdatePlan,
-    apply_patch, atomic_replace_executable, choose_update_plan, extract_and_apply_tarball_bytes,
-    generate_patch, hash_extension_dir, parse_semver, parse_sha256sums, validate_release_url,
+    DEFAULT_REPO, ExtensionEntry, PatchEntry, TarballEntry, UpdateInfo, UpdateManifest,
+    UpdateMethod, UpdatePlan, UpdateStatus, apply_patch, atomic_replace_executable,
+    choose_update_plan, extract_and_apply_tarball_bytes, generate_patch, hash_extension_dir,
+    parse_semver, parse_sha256sums, releases_url, validate_changelog_url, validate_release_url,
 };
 
 struct TempDir(PathBuf);
@@ -282,4 +283,33 @@ fn extract_and_apply_tarball_updates_binary_and_respects_extension_symlink() {
     assert!(!ext_updated2);
     assert!(symlink_skipped2);
     assert_eq!(fs::read_to_string(sym_target.join("extension.js")).unwrap(), "repo-dev");
+}
+
+#[test]
+fn validate_changelog_url_and_status_url_work() {
+    let base = releases_url(DEFAULT_REPO);
+    let tag_url = format!("{base}/tag/v0.1.7");
+    assert!(validate_changelog_url(&base, DEFAULT_REPO).is_ok());
+    assert!(validate_changelog_url(&tag_url, DEFAULT_REPO).is_ok());
+
+    assert!(validate_changelog_url("http://github.com/colabhoangbui2110/cliprune/releases", DEFAULT_REPO).is_err());
+    assert!(validate_changelog_url("https://evil.example/releases/tag/v0.1.7", DEFAULT_REPO).is_err());
+    assert!(validate_changelog_url(&format!("{base}/../admin"), DEFAULT_REPO).is_err());
+    assert!(validate_changelog_url(&format!("{base}-evil"), DEFAULT_REPO).is_err());
+
+    assert_eq!(UpdateStatus::Idle.changelog_url(DEFAULT_REPO), base);
+    let avail = UpdateStatus::Available(UpdateInfo {
+        current_version: "0.1.6".into(),
+        latest_version: "0.1.7".into(),
+        tag: "v0.1.7".into(),
+        release_url: tag_url.clone(),
+        notes_summary: String::new(),
+        method: UpdateMethod::DeltaPatch,
+        download_size: 100,
+        extension_changed: false,
+        manifest: None,
+        fallback_tarball_url: None,
+        fallback_tarball_sha256: None,
+    });
+    assert_eq!(avail.changelog_url(DEFAULT_REPO), tag_url);
 }

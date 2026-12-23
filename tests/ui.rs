@@ -1210,22 +1210,44 @@ fn settings_update_controls_and_toolbar_badge_work() {
     model.update_apply = Some(Arc::new(move |info: UpdateInfo| {
         applied_cb.lock().unwrap().push(info.latest_version);
     }));
+    let opened = Arc::new(Mutex::new(Vec::<String>::new()));
+    let opened_cb = Arc::clone(&opened);
+    model.open_url = Some(Arc::new(move |url: String| {
+        opened_cb.lock().unwrap().push(url);
+    }));
 
     let env = Env { system_dark: true, scale: 1.0 };
     let mut rt = Runtime::new(model, view, (1280.0, 620.0), env);
     rt.frame(0.0);
     assert!(rt.find("update-available-pill").is_none());
+    assert!(!rt.state.app.settings.auto_update);
 
-    // Open Settings and trigger manual check.
+    // Open Settings, verify changelog link + opt-in auto-update toggle, and trigger manual check.
     rt.click("settings-btn");
     rt.frame(1.0 / 60.0);
+    rt.click("update-changelog-btn");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        *opened.lock().unwrap(),
+        vec!["https://github.com/colabhoangbui2110/cliprune/releases"]
+    );
+
+    rt.click("auto-update-toggle");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.app.settings.auto_update);
+    assert!(rt.state.app.store.load_settings().unwrap().auto_update);
+    rt.click("auto-update-toggle");
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.app.settings.auto_update);
+    assert!(!rt.state.app.store.load_settings().unwrap().auto_update);
+
     rt.click("update-check-btn");
     rt.frame(1.0 / 60.0);
     assert_eq!(*checked.lock().unwrap(), 1);
     assert_eq!(rt.state.app.update_status, UpdateStatus::Checking);
     assert!(rt.find("update-busy-pill").is_some());
 
-    // Simulate update available -> badge shows in toolbar and apply button works.
+    // Simulate update available -> badge shows in toolbar, changelog opens tag URL, and apply works.
     let info = UpdateInfo {
         current_version: "0.1.6".into(),
         latest_version: "0.1.7".into(),
@@ -1250,6 +1272,13 @@ fn settings_update_controls_and_toolbar_badge_work() {
     rt.frame(1.0 / 60.0);
     assert!(rt.state.app.settings_open);
     assert!(rt.find("update-apply-btn").is_some());
+
+    rt.click("update-changelog-btn");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        opened.lock().unwrap().last().map(String::as_str),
+        Some("https://github.com/colabhoangbui2110/cliprune/releases/tag/v0.1.7")
+    );
 
     rt.click("update-apply-btn");
     rt.frame(1.0 / 60.0);

@@ -22,7 +22,7 @@ use crate::store::{
     AutoPasteMode, Clip, DockEdge, LayoutKind, NewClip, QueryTab, SecretFilter, ThemeMode,
     TimeFilter,
 };
-use crate::updater::{CURRENT_VERSION, UpdateInfo, UpdateStatus};
+use crate::updater::{CURRENT_VERSION, DEFAULT_REPO, UpdateInfo, UpdateStatus};
 
 const PINBOARD_COLORS: [&str; 6] = [
     "#8b5cf6", "#10b981", "#3b82f6", "#f97316", "#ec4899", "#eab308",
@@ -45,6 +45,7 @@ pub struct UiModel {
     pub autostart_toggle: Option<Arc<dyn Fn(bool) -> Result<bool, String> + Send + Sync>>,
     pub update_check: Option<Arc<dyn Fn() + Send + Sync>>,
     pub update_apply: Option<Arc<dyn Fn(UpdateInfo) + Send + Sync>>,
+    pub open_url: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub shortcut_cmd: String,
     pub shortcut_binding: String,
     pub shortcut_edit: TextEdit,
@@ -142,6 +143,7 @@ impl UiModel {
             autostart_toggle: None,
             update_check: None,
             update_apply: None,
+            open_url: None,
             shortcut_cmd,
             shortcut_binding,
             shortcut_edit,
@@ -2981,24 +2983,92 @@ fn settings_modal(s: &UiModel, p: Palette) -> El {
                     },
                 ),
             };
-            row()
-                .justify_between()
-                .center_y()
+            col()
+                .gap(8.0)
+                .padding(10.0)
+                .radius(radius::MD)
+                .fill(p.card_alt)
+                .border(1.0, p.border)
                 .child(
-                    col()
-                        .gap(2.0)
+                    row()
+                        .justify_between()
+                        .center_y()
+                        .gap(8.0)
                         .child(
-                            text("Phiên bản & Cập nhật")
-                                .font(TextStyle::new(12.0, 600.0))
+                            col()
+                                .gap(2.0)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .child(
+                                    text("Phiên bản & Cập nhật")
+                                        .font(TextStyle::new(12.0, 600.0))
+                                        .color(p.muted),
+                                )
+                                .child(
+                                    text(status_text)
+                                        .font(TextStyle::new(11.0, 500.0))
+                                        .color(status_color),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .center_y()
+                                .child(
+                                    pill_button(
+                                        "update-changelog-btn",
+                                        "Changelog ↗",
+                                        false,
+                                        p.accent,
+                                        p,
+                                    )
+                                    .on_press(|m: &mut UiModel| {
+                                        let url = m.app.update_status.changelog_url(DEFAULT_REPO);
+                                        if let Some(ref open_fn) = m.open_url {
+                                            open_fn(url);
+                                        }
+                                    }),
+                                )
+                                .child(action_el),
+                        ),
+                )
+                .child(
+                    row()
+                        .justify_between()
+                        .center_y()
+                        .pt(6.0)
+                        .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
+                        .child(
+                            text("Tự động cập nhật (opt-in)")
+                                .font(TextStyle::new(11.5, 500.0))
                                 .color(p.muted),
                         )
                         .child(
-                            text(status_text)
-                                .font(TextStyle::new(11.0, 500.0))
-                                .color(status_color),
+                            pill_button(
+                                "auto-update-toggle",
+                                if s.app.settings.auto_update {
+                                    "Đang bật"
+                                } else {
+                                    "Đang tắt"
+                                },
+                                s.app.settings.auto_update,
+                                p.success,
+                                p,
+                            )
+                            .on_press(|m: &mut UiModel| {
+                                let next = !m.app.settings.auto_update;
+                                m.app.set_auto_update(next);
+                                m.app.set_toast(
+                                    if next {
+                                        "Đã bật tự động cập nhật ngầm"
+                                    } else {
+                                        "Đã tắt tự động cập nhật ngầm"
+                                    },
+                                    now_ms(),
+                                );
+                            }),
                         ),
                 )
-                .child(action_el)
         })
         .child(
             row()

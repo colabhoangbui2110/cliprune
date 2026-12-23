@@ -231,6 +231,17 @@ pub enum UpdateStatus {
     Error(String),
 }
 
+impl UpdateStatus {
+    pub fn changelog_url(&self, repo: &str) -> String {
+        if let Self::Available(info) = self
+            && validate_changelog_url(&info.release_url, repo).is_ok()
+        {
+            return info.release_url.clone();
+        }
+        releases_url(repo)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdatePlan {
     DeltaPatch(PatchEntry),
@@ -266,6 +277,41 @@ pub fn default_extension_dir() -> PathBuf {
             .join(EXT_UUID);
     }
     PathBuf::from(EXT_UUID)
+}
+
+pub fn releases_url(repo: &str) -> String {
+    format!("https://github.com/{repo}/releases")
+}
+
+pub fn validate_changelog_url(url: &str, repo: &str) -> Result<(), UpdateError> {
+    if url.is_empty()
+        || url.contains("..")
+        || url.contains('\\')
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(UpdateError::Invalid(format!("URL changelog không hợp lệ: {url}")));
+    }
+    let exact = releases_url(repo);
+    let prefix = format!("{exact}/");
+    if url == exact || url.starts_with(&prefix) {
+        Ok(())
+    } else {
+        Err(UpdateError::Invalid(format!(
+            "URL changelog ngoài GitHub releases của {repo}: {url}"
+        )))
+    }
+}
+
+pub fn open_changelog_url(url: &str, repo: &str) -> Result<(), UpdateError> {
+    validate_changelog_url(url, repo)?;
+    Command::new("xdg-open")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| UpdateError::Io(format!("không mở được trình duyệt: {e}")))?;
+    Ok(())
 }
 
 pub fn validate_release_url(url: &str, repo: &str) -> Result<(), UpdateError> {
