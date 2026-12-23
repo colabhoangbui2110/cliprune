@@ -590,3 +590,119 @@ fn card_and_preview_secret_toggle_buttons_work() {
     assert_eq!(rt.state.app.clips[0].secret_override, Some(false));
     assert!(rt.find("preview-reveal-toggle").is_none());
 }
+
+#[test]
+fn bottom_strip_space_quick_look_preserves_window_width() {
+    let (_tmp, model) = make_model("bottom-strip-ql-width");
+    let env = Env { system_dark: true, scale: 1.0 };
+    let mut rt = Runtime::new(model, view, (1920.0, 368.0), env);
+    rt.frame(0.0);
+
+    assert_eq!(rt.state.bottom_strip_width.get(), 1920.0);
+    assert_eq!(
+        rt.state
+            .placement_target_size(LayoutKind::BottomStrip, DockEdge::Bottom, true, false),
+        (1920.0, 368.0)
+    );
+    assert_eq!(
+        rt.state
+            .placement_target_size(LayoutKind::BottomStrip, DockEdge::Bottom, false, true),
+        (1920.0, 620.0)
+    );
+
+    rt.update(|_, tx| tx.focus("cliprune-root", true));
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent::from(Key::Text(" ".into())));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.app.quick_look);
+    assert!(rt.find("quick-look-drawer").is_some());
+    assert_eq!(rt.state.bottom_strip_width.get(), 1920.0);
+
+    // Switching to Spotlight and back preserves the measured BottomStrip width.
+    rt.update(|s, _| {
+        s.app.set_layout(LayoutKind::Spotlight);
+    });
+    rt.set_viewport((1060.0, 640.0), 1.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.bottom_strip_width.get(), 1920.0);
+
+    rt.update(|s, _| {
+        s.app.set_layout(LayoutKind::BottomStrip);
+    });
+    assert_eq!(
+        rt.state
+            .placement_target_size(LayoutKind::BottomStrip, DockEdge::Bottom, false, false),
+        (1920.0, 368.0)
+    );
+}
+
+#[test]
+fn arrow_navigation_scrolls_selected_card_into_view() {
+    let (_tmp, mut model) = make_model("arrow-scroll");
+    for i in 0..10 {
+        let body = format!("clip number {i}");
+        model
+            .app
+            .on_ingest(
+                NewClip {
+                    hash: sha256_hex(body.as_bytes()),
+                    kind: ClipKind::Text,
+                    text_content: Some(body),
+                    html_content: None,
+                    image_bytes: None,
+                    image_width: None,
+                    image_height: None,
+                    source_app: Some("Warp".into()),
+                    source_app_id: None,
+                    preview_meta: "1 dòng".into(),
+                    copied_at: 100 + i,
+                },
+                100 + i,
+            )
+            .unwrap();
+    }
+    assert_eq!(model.app.clips.len(), 12);
+
+    let env = Env { system_dark: true, scale: 1.0 };
+    let mut rt = Runtime::new(model, view, (1280.0, 368.0), env);
+    rt.frame(0.0);
+    assert_eq!(rt.scroll_offset_f64("strip-scroll").unwrap().0, 0.0);
+
+    rt.update(|_, tx| tx.focus("cliprune-root", true));
+    rt.frame(1.0 / 60.0);
+    for _ in 0..8 {
+        rt.key(KeyEvent::from(Key::Right));
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.app.selected_index, 8);
+    assert!(
+        rt.scroll_offset_f64("strip-scroll").unwrap().0 > 0.0,
+        "expected strip-scroll to move right, got {:?}",
+        rt.scroll_offset_f64("strip-scroll")
+    );
+
+    for _ in 0..8 {
+        rt.key(KeyEvent::from(Key::Left));
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.app.selected_index, 0);
+    assert_eq!(rt.scroll_offset_f64("strip-scroll").unwrap().0, 0.0);
+
+    rt.update(|s, _| {
+        s.app.set_layout(LayoutKind::Spotlight);
+    });
+    rt.set_viewport((920.0, 420.0), 1.0);
+    rt.frame(1.0 / 60.0);
+    rt.update(|_, tx| tx.focus("cliprune-root", true));
+    rt.frame(1.0 / 60.0);
+    for _ in 0..10 {
+        rt.key(KeyEvent::from(Key::Down));
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.app.selected_index, 10);
+    assert!(
+        rt.scroll_offset_f64("spotlight-list").unwrap().1 > 0.0,
+        "expected spotlight-list to scroll down, got {:?}",
+        rt.scroll_offset_f64("spotlight-list")
+    );
+}

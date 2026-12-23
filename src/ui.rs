@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs;
 use std::sync::Arc;
@@ -48,6 +48,8 @@ pub struct UiModel {
     pub shortcut_apply: Option<Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>>,
     pub last_error: Option<String>,
     pub ydotool_status: String,
+    pub last_window_size: Cell<(f32, f32)>,
+    pub bottom_strip_width: Cell<f32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -116,7 +118,38 @@ impl UiModel {
             shortcut_apply: None,
             last_error: None,
             ydotool_status,
+            last_window_size: Cell::new((0.0, 0.0)),
+            bottom_strip_width: Cell::new(0.0),
         }
+    }
+
+    pub fn placement_target_size(
+        &self,
+        layout: LayoutKind,
+        dock_edge: DockEdge,
+        quick_look: bool,
+        modal_open: bool,
+    ) -> (f32, f32) {
+        let (w, h) = target_size_for_placement(layout, dock_edge, quick_look, modal_open);
+        let strip_w = self.bottom_strip_width.get();
+        if layout == LayoutKind::BottomStrip && strip_w >= 420.0 {
+            (strip_w, h)
+        } else {
+            (w, h)
+        }
+    }
+
+    pub fn scroll_selected_into_view(&self, tx: &mut Tx) {
+        if self.app.clips.is_empty() {
+            return;
+        }
+        let idx = self.app.selected_index.min(self.app.clips.len() - 1);
+        let (scope, key) = match self.app.settings.layout {
+            LayoutKind::BottomStrip => ("strip-scroll", format!("clip-card-{idx}")),
+            LayoutKind::Spotlight => ("spotlight-list", format!("sp-row-{idx}")),
+            LayoutKind::FloatingDock => ("dock-scroll", format!("clip-card-{idx}")),
+        };
+        tx.scroll_into_view_in(scope, key);
     }
 
     pub fn set_shortcut_binding(&mut self, binding: String) {
@@ -189,12 +222,12 @@ impl UiModel {
                 visible: true,
             } = effect
             {
-                tx.resize_window_instant(target_size_for_placement(
-                    layout,
-                    dock_edge,
-                    quick_look,
-                    modal_open,
-                ));
+                let target = self.placement_target_size(layout, dock_edge, quick_look, modal_open);
+                let (cur_w, cur_h) = self.last_window_size.get();
+                if (target.0 - cur_w).abs() > 1.0 || (target.1 - cur_h).abs() > 1.0 {
+                    tx.resize_window_instant(target);
+                }
+                self.scroll_selected_into_view(tx);
             }
             if let Some(ref sink) = self.effect_sink {
                 sink(effect);
@@ -1803,6 +1836,7 @@ fn layout_spotlight(s: &UiModel, p: Palette, now: i64) -> El {
                             m.emit_effects(fx, tx);
                         } else {
                             m.app.selected_index = i;
+                            m.scroll_selected_into_view(tx);
                         }
                     })
                     .child(
@@ -3248,6 +3282,13 @@ fn filter_panel_modal(s: &UiModel, p: Palette) -> El {
 }
 
 pub fn view(s: &UiModel, cx: &mut Cx<UiModel>) -> El {
+    let (win_w, win_h) = cx.window_size();
+    if win_w > 0.0 && win_h > 0.0 {
+        s.last_window_size.set((win_w, win_h));
+        if s.app.settings.layout == LayoutKind::BottomStrip && win_w >= 420.0 {
+            s.bottom_strip_width.set(win_w);
+        }
+    }
     let p = palette(s, cx.system_dark());
     let now = now_ms();
 
@@ -3354,9 +3395,30 @@ pub fn handle_key_event(s: &mut UiModel, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(key) = action else {
         return false;
     };
+    let prev_selected = s.app.selected_index;
+    let prev_tab = s.app.tab.clone();
     let fx = s.app.handle_key(key, now);
     s.sync_search_edit();
     s.emit_effects(fx, tx);
+    if !s.app.has_open_modal()
+        && (s.app.selected_index != prev_selected
+            || s.app.tab != prev_tab
+            || matches!(
+                key,
+                ActionKey::Left
+                    | ActionKey::Right
+                    | ActionKey::Up
+                    | ActionKey::Down
+                    | ActionKey::ShiftLeft
+                    | ActionKey::ShiftRight
+                    | ActionKey::ShiftUp
+                    | ActionKey::ShiftDown
+                    | ActionKey::Tab
+                    | ActionKey::ShiftTab
+            ))
+    {
+        s.scroll_selected_into_view(tx);
+    }
     true
 }
 
