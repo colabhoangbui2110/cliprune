@@ -60,12 +60,12 @@ Trình quản lý clipboard native cho Linux, render bằng GPU và lấy cảm 
 
 ### Cách nhanh: Tải bản build sẵn từ GitHub Releases
 
-Tải `cliprune-v0.1.6-linux-x86_64.tar.gz` và `SHA256SUMS.txt` tại [GitHub Releases](https://github.com/colabhoangbui2110/cliprune/releases/latest):
+Tải `cliprune-v0.1.7-linux-x86_64.tar.gz` và `SHA256SUMS.txt` tại [GitHub Releases](https://github.com/colabhoangbui2110/cliprune/releases/latest):
 
 ```bash
 sha256sum -c SHA256SUMS.txt
-tar -xzf cliprune-v0.1.6-linux-x86_64.tar.gz
-cd cliprune-v0.1.6-linux-x86_64
+tar -xzf cliprune-v0.1.7-linux-x86_64.tar.gz
+cd cliprune-v0.1.7-linux-x86_64
 mkdir -p "$HOME/.local/bin"
 install -m 755 cliprune "$HOME/.local/bin/cliprune"
 ./scripts/install-gnome-ext.sh   # Chỉ cần trên GNOME Wayland
