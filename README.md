@@ -56,7 +56,24 @@ Trình quản lý clipboard native cho Linux, render bằng GPU và lấy cảm 
 
 ## Hướng dẫn tải và cài đặt
 
-### Bước 1: Cài gói phụ thuộc và Rust
+### Cách nhanh: Tải bản build sẵn từ GitHub Releases
+
+Tải `cliprune-v0.1.0-linux-x86_64.tar.gz` và `SHA256SUMS.txt` tại [GitHub Releases](https://github.com/colabhoangbui2110/cliprune/releases/latest):
+
+```bash
+sha256sum -c SHA256SUMS.txt
+tar -xzf cliprune-v0.1.0-linux-x86_64.tar.gz
+cd cliprune-v0.1.0-linux-x86_64
+mkdir -p "$HOME/.local/bin"
+install -m 755 cliprune "$HOME/.local/bin/cliprune"
+./scripts/install-gnome-ext.sh   # Chỉ cần trên GNOME Wayland
+```
+
+> Bản build sẵn dành cho **Linux x86_64 (`glibc >= 2.43`, Ubuntu 26.04+)**. Nếu máy bạn dùng distro cũ hơn (`glibc < 2.43`), hãy build từ mã nguồn theo các bước bên dưới.
+
+### Build từ mã nguồn
+
+#### Bước 1: Cài gói phụ thuộc và Rust
 
 **Ubuntu / Debian:**
 ```bash
@@ -80,16 +97,11 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 source "$HOME/.cargo/env"
 ```
 
-### Bước 2: Tải mã nguồn và biên dịch
+#### Bước 2: Tải mã nguồn và biên dịch
 
 ```bash
-# Thay <REPO_URL> bằng địa chỉ Git của repo ClipRune
-git clone <REPO_URL> cliprune
+git clone https://github.com/colabhoangbui2110/cliprune.git
 cd cliprune
-
-# Nếu dùng nhánh phát triển mới nhất:
-# git checkout feat/cliprune-v1
-
 cargo build --release
 ```
 

@@ -1,0 +1,7 @@
+[build]
+# Limit parallel rustc/ld jobs to avoid OOM when linking Rune on 14 GiB RAM.
+jobs = 2
+
+[target.x86_64-unknown-linux-gnu]
+# Trade a small amount of disk I/O for lower GNU ld peak memory usage.
+rustflags = ["-C", "link-arg=-Wl,--no-keep-memory"]
