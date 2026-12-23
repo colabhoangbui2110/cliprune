@@ -12,7 +12,7 @@ use cliprune::shortcut;
 use cliprune::classify::ClipKind;
 use cliprune::clipboard::{
     IngestPayload, SELF_COPY_SUPPRESS_MS, SelfCopyGuard, build_new_clip_from_ingest,
-    copy_via_wl_copy, trigger_ydotool_paste, ydotool_available,
+    copy_via_wl_copy, trigger_ydotool_paste, ydotool_available, ydotool_socket_ready,
 };
 use cliprune::ipc::{
     ExtPush, IpcError, IpcRequest, IpcResponse, IpcServer, ServerEvent, default_socket_path,
@@ -382,18 +382,17 @@ fn run_daemon(show_on_start: bool) -> i32 {
                         let hide_ok = s.app.should_apply_delayed_hide(show_generation);
                         let layout = s.app.settings.layout;
                         let dock_edge = s.app.settings.dock_edge;
-                        let auto_paste = hide_ok
-                            && s.app.settings.auto_paste == AutoPasteMode::Ydotool
-                            && s.app.ydotool_ok;
-                        let _ = tx_g.send((hide_ok, layout, dock_edge, auto_paste));
+                        let auto_paste =
+                            hide_ok && s.app.settings.auto_paste == AutoPasteMode::Ydotool;
+                        let ydotool_ok = s.app.ydotool_ok;
+                        let _ = tx_g.send((hide_ok, layout, dock_edge, auto_paste, ydotool_ok));
                     });
-                    if let Ok((true, layout, dock_edge, auto_paste)) =
+                    if let Ok((true, layout, dock_edge, auto_paste, ydotool_ok)) =
                         rx_g.recv_timeout(Duration::from_secs(2))
                     {
                         h.hide();
-                        if let Some(server) =
-                            ipc_copy.lock().unwrap_or_else(|e| e.into_inner()).clone()
-                        {
+                        let server_opt = ipc_copy.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        let ext_pasted = if let Some(ref server) = server_opt {
                             server.push_to_extension(&ExtPush::Place {
                                 layout,
                                 dock_edge,
@@ -403,11 +402,26 @@ fn run_daemon(show_on_start: bool) -> i32 {
                                 width: None,
                                 height: None,
                             });
-                        }
-                        if auto_paste {
-                            thread::spawn(|| {
+                            if auto_paste && server.extension_can_paste() {
+                                server.push_to_extension(&ExtPush::Paste);
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if auto_paste && !ext_pasted && ydotool_ok {
+                            let err_h = h.clone();
+                            thread::spawn(move || {
                                 if let Err(err) = trigger_ydotool_paste() {
                                     eprintln!("cliprune: ydotool failed: {err}");
+                                    err_h.update(|s, _| {
+                                        s.app.set_toast(
+                                            "Auto-paste lỗi: hãy đăng xuất/đăng nhập lại để bật GNOME/ydotool",
+                                            now_ms(),
+                                        );
+                                    });
                                 }
                             });
                         }
@@ -499,6 +513,7 @@ fn run_daemon(show_on_start: bool) -> i32 {
                 let (tx_r, rx_r) = std::sync::mpsc::sync_channel(1);
                 let g = Arc::clone(&dispatch_guard);
                 let idir = dispatch_images.clone();
+                let ipc_next = Arc::clone(&dispatch_ipc);
                 dispatch_handle.update(move |s, _| {
                     let res = match s.app.store.stack_pop_head() {
                         Ok(Some(clip)) => {
@@ -509,11 +524,24 @@ fn run_daemon(show_on_start: bool) -> i32 {
                             let _ = s.app.refresh();
                             if copy_res.is_ok()
                                 && s.app.settings.auto_paste == AutoPasteMode::Ydotool
-                                && s.app.ydotool_ok
                             {
-                                thread::spawn(|| {
-                                    let _ = trigger_ydotool_paste();
-                                });
+                                let ext_pasted = ipc_next
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .as_ref()
+                                    .is_some_and(|server| {
+                                        if server.extension_can_paste() {
+                                            server.push_to_extension(&ExtPush::Paste);
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    });
+                                if !ext_pasted && s.app.ydotool_ok {
+                                    thread::spawn(|| {
+                                        let _ = trigger_ydotool_paste();
+                                    });
+                                }
                             }
                             match copy_res {
                                 Ok(()) => IpcResponse::ok_msg("copied next stack item"),
@@ -573,16 +601,20 @@ fn run_daemon(show_on_start: bool) -> i32 {
                 IpcResponse::ok_msg("resumed")
             }
             IpcRequest::Status => {
-                let ext = dispatch_ipc
+                let (ext, ext_can_paste) = dispatch_ipc
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .as_ref()
-                    .is_some_and(|s| s.extension_connected());
+                    .map_or((false, false), |s| {
+                        (s.extension_connected(), s.extension_can_paste())
+                    });
                 let dc = dispatch_dc.load(std::sync::atomic::Ordering::Relaxed);
                 let data = serde_json::json!({
                     "running": true,
                     "extension_connected": ext,
+                    "extension_can_paste": ext_can_paste,
                     "data_control": dc,
+                    "ydotool_socket": ydotool_socket_ready(),
                     "visible": dispatch_handle.is_visible(),
                 });
                 IpcResponse {
@@ -595,7 +627,7 @@ fn run_daemon(show_on_start: bool) -> i32 {
                 dispatch_handle.quit();
                 IpcResponse::ok_msg("quitting")
             }
-            IpcRequest::ExtHello => IpcResponse::ok(),
+            IpcRequest::ExtHello { .. } => IpcResponse::ok(),
             IpcRequest::Ingest {
                 mime_types,
                 text,
@@ -662,9 +694,11 @@ fn run_daemon(show_on_start: bool) -> i32 {
             let push_ipc = Arc::clone(&server_ipc);
             server_handle.update(move |s, _| {
                 s.app.bridge_status = status;
+                let server_opt = push_ipc.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                s.app.ext_can_paste =
+                    connected && server_opt.as_ref().is_some_and(|srv| srv.extension_can_paste());
                 if connected
-                    && let Some(server) =
-                        push_ipc.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                    && let Some(server) = server_opt
                 {
                     let layout = s.app.settings.layout;
                     let dock_edge = s.app.settings.dock_edge;

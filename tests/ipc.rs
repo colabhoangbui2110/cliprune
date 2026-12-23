@@ -151,6 +151,7 @@ fn extension_hello_receives_place_push_and_tracks_disconnect() {
     let ack_resp: IpcResponse = serde_json::from_str(&ack).unwrap();
     assert!(ack_resp.ok);
     assert!(server.extension_connected());
+    assert!(!server.extension_can_paste());
 
     let push = ExtPush::Place {
         layout: LayoutKind::FloatingDock,
@@ -180,6 +181,43 @@ fn extension_hello_receives_place_push_and_tracks_disconnect() {
     assert!(!server.extension_connected());
     server.shutdown_in_place();
     assert!(!sock.exists());
+}
+
+#[test]
+fn extension_hello_with_can_paste_receives_paste_and_resets_on_disconnect() {
+    let tmp = TempDir::new("ext-paste");
+    let sock = tmp.0.join("cliprune.sock");
+    let server = IpcServer::bind(&sock, |_| {}).unwrap();
+
+    let mut ext = UnixStream::connect(&sock).unwrap();
+    ext.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    ext.write_all(b"{\"cmd\":\"ext-hello\",\"can_paste\":true}\n")
+        .unwrap();
+    ext.flush().unwrap();
+
+    let mut reader = BufReader::new(ext.try_clone().unwrap());
+    let mut ack = String::new();
+    reader.read_line(&mut ack).unwrap();
+    assert!(server.extension_connected());
+    assert!(server.extension_can_paste());
+
+    server.push_to_extension(&ExtPush::Paste);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let decoded: ExtPush = serde_json::from_str(&line).unwrap();
+    assert_eq!(decoded, ExtPush::Paste);
+
+    drop(reader);
+    drop(ext);
+    for _ in 0..40 {
+        if !server.extension_connected() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!server.extension_connected());
+    assert!(!server.extension_can_paste());
+    server.shutdown_in_place();
 }
 
 #[test]

@@ -528,3 +528,36 @@ fn settings_shortcut_presets_and_custom_input_work() {
         vec!["<Control><Alt>v", "<Alt>v", "Super+Shift+H", "v"]
     );
 }
+
+#[test]
+fn spotlight_row_selects_on_first_click_and_copies_on_second_click() {
+    use cliprune::state::UiEffect;
+    use std::sync::{Arc, Mutex};
+
+    let (_tmp, mut model) = make_model("spotlight-click-copy");
+    model.app.set_layout(LayoutKind::Spotlight);
+    let captured: Arc<Mutex<Vec<UiEffect>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_cb = Arc::clone(&captured);
+    model.effect_sink = Some(Arc::new(move |fx| {
+        cap_cb.lock().unwrap().push(fx);
+    }));
+
+    let env = Env { system_dark: true, scale: 1.0 };
+    let mut rt = Runtime::new(model, view, (1060.0, 640.0), env);
+    rt.frame(0.0);
+    assert_eq!(rt.state.app.selected_index, 0);
+
+    // First click on row 1 selects it without copying.
+    rt.click("sp-row-1");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.app.selected_index, 1);
+    assert!(captured.lock().unwrap().is_empty());
+
+    // Second click on the already-selected row copies & hides.
+    rt.click("sp-row-1");
+    rt.frame(1.0 / 60.0);
+    assert!(captured.lock().unwrap().iter().any(|fx| matches!(
+        fx,
+        UiEffect::CopyAndHide { clip, .. } if clip.source_app.as_deref() == Some("Firefox")
+    )));
+}

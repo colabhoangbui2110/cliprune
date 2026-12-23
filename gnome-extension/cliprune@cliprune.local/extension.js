@@ -1,3 +1,4 @@
+import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
@@ -35,6 +36,41 @@ function isClipRuneWindow(win) {
     return wm === 'cliprune' || wm.includes('cliprune')
         || gtkId === 'cliprune' || gtkId.includes('cliprune')
         || title === 'cliprune';
+}
+
+const TERMINAL_IDS = [
+    'gnome-terminal',
+    'org.gnome.terminal',
+    'kgx',
+    'org.gnome.console',
+    'ptyxis',
+    'org.gnome.ptyxis',
+    'alacritty',
+    'kitty',
+    'wezterm',
+    'foot',
+    'tilix',
+    'konsole',
+    'terminator',
+    'xterm',
+    'urxvt',
+    'ghostty',
+    'warp',
+    'tabby',
+    'hyper',
+    'rio',
+    'sakura',
+    'xfce4-terminal',
+    'mate-terminal',
+    'st-256color',
+];
+
+function isTerminalWindow(win) {
+    if (!win)
+        return false;
+    const wm = (win.get_wm_class?.() || '').toLowerCase();
+    const gtkId = (win.get_gtk_application_id?.() || '').toLowerCase();
+    return TERMINAL_IDS.some(id => wm.includes(id) || gtkId.includes(id));
 }
 
 function hasMime(mimes, target) {
@@ -76,6 +112,9 @@ export default class ClipRuneBridgeExtension extends Extension {
 
         this._placeTimer = 0;
         this._settleTimer = 0;
+        this._pasteTimer = 0;
+        this._pasteReleaseTimer = 0;
+        this._vkbd = null;
         this._placing = false;
         this._selection = global.display.get_selection();
         this._selHandlerId = this._selection.connect(
@@ -126,6 +165,15 @@ export default class ClipRuneBridgeExtension extends Extension {
             GLib.source_remove(this._settleTimer);
             this._settleTimer = 0;
         }
+        if (this._pasteTimer) {
+            GLib.source_remove(this._pasteTimer);
+            this._pasteTimer = 0;
+        }
+        if (this._pasteReleaseTimer) {
+            GLib.source_remove(this._pasteReleaseTimer);
+            this._pasteReleaseTimer = 0;
+        }
+        this._vkbd = null;
         if (this._selHandlerId) {
             this._selection.disconnect(this._selHandlerId);
             this._selHandlerId = 0;
@@ -226,6 +274,72 @@ export default class ClipRuneBridgeExtension extends Extension {
                 // Window closed in the meantime.
             }
         }
+    }
+
+    _canVirtualPaste() {
+        try {
+            return Boolean(Clutter.get_default_backend?.()?.get_default_seat?.()?.create_virtual_device);
+        } catch (_e) {
+            return false;
+        }
+    }
+
+    _ensureVirtualKeyboard() {
+        if (this._vkbd)
+            return this._vkbd;
+        const backend = Clutter.get_default_backend?.();
+        const seat = backend?.get_default_seat?.();
+        if (!seat?.create_virtual_device)
+            return null;
+        this._vkbd = seat.create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
+        return this._vkbd;
+    }
+
+    _performPaste() {
+        if (this._pasteTimer) {
+            GLib.source_remove(this._pasteTimer);
+            this._pasteTimer = 0;
+        }
+        if (this._pasteReleaseTimer) {
+            GLib.source_remove(this._pasteReleaseTimer);
+            this._pasteReleaseTimer = 0;
+        }
+        this._restorePrevFocus();
+        this._pasteTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 120, () => {
+            this._pasteTimer = 0;
+            try {
+                const target = global.display.get_focus_window() || this._prevWindow;
+                if (!target || isClipRuneWindow(target))
+                    return GLib.SOURCE_REMOVE;
+                const vkbd = this._ensureVirtualKeyboard();
+                if (!vkbd)
+                    return GLib.SOURCE_REMOVE;
+                const useShift = isTerminalWindow(target);
+                const vKey = useShift ? Clutter.KEY_V : Clutter.KEY_v;
+                const now = GLib.get_monotonic_time();
+                vkbd.notify_keyval(now, Clutter.KEY_Control_L, Clutter.KeyState.PRESSED);
+                if (useShift)
+                    vkbd.notify_keyval(now, Clutter.KEY_Shift_L, Clutter.KeyState.PRESSED);
+                vkbd.notify_keyval(now, vKey, Clutter.KeyState.PRESSED);
+
+                this._pasteReleaseTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 25, () => {
+                    this._pasteReleaseTimer = 0;
+                    try {
+                        const rel = GLib.get_monotonic_time();
+                        vkbd.notify_keyval(rel, vKey, Clutter.KeyState.RELEASED);
+                        if (useShift)
+                            vkbd.notify_keyval(rel, Clutter.KEY_Shift_L, Clutter.KeyState.RELEASED);
+                        vkbd.notify_keyval(rel, Clutter.KEY_Control_L, Clutter.KeyState.RELEASED);
+                    } catch (err) {
+                        console.error('[ClipRune] virtual paste release failed:', err);
+                    }
+                    return GLib.SOURCE_REMOVE;
+                });
+            } catch (err) {
+                console.error('[ClipRune] virtual paste failed:', err);
+            }
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     _computeCoords(place, wa, measuredW, measuredH) {
@@ -370,7 +484,7 @@ export default class ClipRuneBridgeExtension extends Extension {
                     base_stream: this._conn.get_input_stream(),
                 });
                 this._outStream = this._conn.get_output_stream();
-                this._sendJson({cmd: 'ext-hello'});
+                this._sendJson({cmd: 'ext-hello', can_paste: this._canVirtualPaste()});
                 this._readLoop();
             } catch (_e) {
                 this._closeSocket();
@@ -397,6 +511,8 @@ export default class ClipRuneBridgeExtension extends Extension {
                         const msg = JSON.parse(bytes);
                         if (msg.event === 'place')
                             this._applyPlacement(msg);
+                        else if (msg.event === 'paste')
+                            this._performPaste();
                     } catch (_e) {}
                 }
                 this._readLoop();

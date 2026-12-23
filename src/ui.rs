@@ -13,6 +13,7 @@ use crate::classify::{
     ClipKind, format_bytes, is_sensitive_text, mask_sensitive_text, parse_color_rgba,
     parse_file_uris, sha256_hex, source_display_name, truncate_chars,
 };
+use crate::clipboard::ydotool_socket_ready;
 use crate::shortcut::{
     DEFAULT_BINDING, PRESET_BINDINGS, format_binding_display, parse_to_gsettings_binding,
 };
@@ -1742,8 +1743,13 @@ fn layout_spotlight(s: &UiModel, p: Palette, now: i64) -> El {
                     )
                     .role("button")
                     .label(title.clone())
-                    .on_press(move |m: &mut UiModel| {
-                        m.app.selected_index = i;
+                    .on_press(move |m: &mut UiModel, tx: &mut Tx| {
+                        if m.app.selected_index == i {
+                            let fx = m.app.copy_clip_at(i, false, now_ms());
+                            m.emit_effects(fx, tx);
+                        } else {
+                            m.app.selected_index = i;
+                        }
                     })
                     .child(
                         row()
@@ -2302,13 +2308,22 @@ fn settings_modal(s: &UiModel, p: Palette) -> El {
         .on_press(move |m: &mut UiModel| m.app.set_max_history(n))
     }));
 
+    let auto_paste_label = if s.app.ext_can_paste {
+        "Tự động dán (GNOME)".to_string()
+    } else if s.app.ydotool_ok && ydotool_socket_ready() {
+        "Tự động dán (ydotool)".to_string()
+    } else if s.app.ydotool_ok {
+        "Tự động dán (chờ đăng nhập lại)".to_string()
+    } else {
+        "Tự động dán (Not installed)".to_string()
+    };
     let auto_paste_row = row()
         .gap(6.0)
         .center_y()
         .child(
             pill_button(
                 "autopaste-off",
-                "Off (Copy only)",
+                "Tắt (Chỉ copy)",
                 s.app.settings.auto_paste == AutoPasteMode::Off,
                 p.accent,
                 p,
@@ -2318,7 +2333,7 @@ fn settings_modal(s: &UiModel, p: Palette) -> El {
         .child(
             pill_button(
                 "autopaste-ydotool",
-                format!("ydotool ({})", s.ydotool_status),
+                auto_paste_label,
                 s.app.settings.auto_paste == AutoPasteMode::Ydotool,
                 p.accent,
                 p,

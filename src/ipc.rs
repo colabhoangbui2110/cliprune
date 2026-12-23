@@ -68,7 +68,10 @@ pub enum IpcRequest {
     PauseToggle,
     Status,
     Quit,
-    ExtHello,
+    ExtHello {
+        #[serde(default)]
+        can_paste: bool,
+    },
     Ingest {
         #[serde(default)]
         mime_types: Vec<String>,
@@ -108,6 +111,7 @@ pub enum ExtPush {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         height: Option<u32>,
     },
+    Paste,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -214,6 +218,7 @@ pub struct IpcServer {
     stop: Arc<AtomicBool>,
     ext_writer: Arc<Mutex<Option<(u64, UnixStream)>>>,
     ext_connected: Arc<AtomicBool>,
+    ext_can_paste: Arc<AtomicBool>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -250,12 +255,14 @@ impl IpcServer {
         let stop = Arc::new(AtomicBool::new(false));
         let ext_writer: Arc<Mutex<Option<(u64, UnixStream)>>> = Arc::new(Mutex::new(None));
         let ext_connected = Arc::new(AtomicBool::new(false));
+        let ext_can_paste = Arc::new(AtomicBool::new(false));
         let next_ext_id = Arc::new(std::sync::atomic::AtomicU64::new(1));
         let handler = Arc::new(on_event);
 
         let stop_bg = Arc::clone(&stop);
         let ext_writer_bg = Arc::clone(&ext_writer);
         let ext_connected_bg = Arc::clone(&ext_connected);
+        let ext_can_paste_bg = Arc::clone(&ext_can_paste);
         let next_ext_id_bg = Arc::clone(&next_ext_id);
 
         let thread = thread::spawn(move || {
@@ -265,9 +272,17 @@ impl IpcServer {
                         let handler = Arc::clone(&handler);
                         let ext_writer = Arc::clone(&ext_writer_bg);
                         let ext_connected = Arc::clone(&ext_connected_bg);
+                        let ext_can_paste = Arc::clone(&ext_can_paste_bg);
                         let next_ext_id = Arc::clone(&next_ext_id_bg);
                         thread::spawn(move || {
-                            handle_client(stream, handler, ext_writer, ext_connected, next_ext_id);
+                            handle_client(
+                                stream,
+                                handler,
+                                ext_writer,
+                                ext_connected,
+                                ext_can_paste,
+                                next_ext_id,
+                            );
                         });
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -285,6 +300,7 @@ impl IpcServer {
             stop,
             ext_writer,
             ext_connected,
+            ext_can_paste,
             thread: Mutex::new(Some(thread)),
         })
     }
@@ -299,11 +315,16 @@ impl IpcServer {
         if failed {
             *guard = None;
             self.ext_connected.store(false, Ordering::Relaxed);
+            self.ext_can_paste.store(false, Ordering::Relaxed);
         }
     }
 
     pub fn extension_connected(&self) -> bool {
         self.ext_connected.load(Ordering::Relaxed)
+    }
+
+    pub fn extension_can_paste(&self) -> bool {
+        self.ext_can_paste.load(Ordering::Relaxed)
     }
 
     pub fn shutdown_in_place(&self) {
@@ -330,6 +351,7 @@ fn handle_client(
     handler: Arc<dyn Fn(ServerEvent) + Send + Sync>,
     ext_writer: Arc<Mutex<Option<(u64, UnixStream)>>>,
     ext_connected: Arc<AtomicBool>,
+    ext_can_paste: Arc<AtomicBool>,
     next_ext_id: Arc<std::sync::atomic::AtomicU64>,
 ) {
     let _ = stream.set_nonblocking(false);
@@ -371,7 +393,7 @@ fn handle_client(
             }
         };
 
-        if matches!(req, IpcRequest::ExtHello) {
+        if let IpcRequest::ExtHello { can_paste } = req {
             if let Ok(push_stream) = write_stream.try_clone() {
                 let id = next_ext_id.fetch_add(1, Ordering::Relaxed);
                 ext_id = Some(id);
@@ -379,6 +401,7 @@ fn handle_client(
                     let mut guard = ext_writer.lock().unwrap_or_else(|e| e.into_inner());
                     *guard = Some((id, push_stream));
                 }
+                ext_can_paste.store(can_paste, Ordering::Relaxed);
                 ext_connected.store(true, Ordering::Relaxed);
                 handler(ServerEvent::ExtensionConnected(true));
                 let _ = write_json_line(&mut write_stream, &IpcResponse::ok_msg("connected"));
@@ -415,6 +438,7 @@ fn handle_client(
         }
         if clear {
             ext_connected.store(false, Ordering::Relaxed);
+            ext_can_paste.store(false, Ordering::Relaxed);
             handler(ServerEvent::ExtensionConnected(false));
         }
     }

@@ -272,6 +272,21 @@ pub fn ydotool_available() -> bool {
         .is_ok_and(|s| s.success())
 }
 
+pub fn ydotool_socket_ready() -> bool {
+    if let Some(sock) = std::env::var_os("YDOTOOL_SOCKET")
+        && !sock.is_empty()
+    {
+        return Path::new(&sock).exists();
+    }
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR")
+        && !runtime_dir.is_empty()
+        && Path::new(&runtime_dir).join(".ydotool_socket").exists()
+    {
+        return true;
+    }
+    Path::new("/tmp/.ydotool_socket").exists()
+}
+
 pub fn copy_text_via_wl_copy(text: &str) -> Result<(), ClipError> {
     let mut child = Command::new("wl-copy")
         .arg("--type")
@@ -325,13 +340,19 @@ pub fn trigger_ydotool_paste() -> Result<(), ClipError> {
     thread::sleep(Duration::from_millis(YDOTOOL_DELAY_MS));
     let out = Command::new("ydotool")
         .args(["key", "29:1", "47:1", "47:0", "29:0"])
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()?;
     if !out.status.success() {
-        return Err(ClipError::CommandFailed(
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        ));
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let detail = match (stderr.is_empty(), stdout.is_empty()) {
+            (false, false) => format!("{stderr}; {stdout}"),
+            (false, true) => stderr,
+            (true, false) => stdout,
+            (true, true) => format!("exit {}", out.status),
+        };
+        return Err(ClipError::CommandFailed(detail));
     }
     Ok(())
 }
