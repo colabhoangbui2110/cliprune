@@ -326,24 +326,26 @@ pub fn ydotool_socket_ready() -> bool {
     Path::new("/tmp/.ydotool_socket").exists()
 }
 
-pub fn copy_text_via_wl_copy(text: &str) -> Result<(), ClipError> {
-    let mut child = Command::new("wl-copy")
-        .arg("--type")
-        .arg("text/plain;charset=utf-8")
+fn run_detached_stdin_cmd(program: &str, args: &[&str], bytes: &[u8]) -> Result<(), ClipError> {
+    let mut child = Command::new(program)
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()?;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(text.as_bytes())?;
+        stdin.write_all(bytes)?;
     }
-    let out = child.wait_with_output()?;
-    if !out.status.success() {
-        return Err(ClipError::CommandFailed(
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        ));
+    // Never wait_with_output() on wl-copy: its forked clipboard server keeps stderr open.
+    let status = child.wait()?;
+    if !status.success() {
+        return Err(ClipError::CommandFailed(format!("{program} exited with {status}")));
     }
     Ok(())
+}
+
+pub fn copy_text_via_wl_copy(text: &str) -> Result<(), ClipError> {
+    run_detached_stdin_cmd("wl-copy", &["--type", "text/plain;charset=utf-8"], text.as_bytes())
 }
 
 pub fn copy_via_wl_copy(
@@ -353,23 +355,7 @@ pub fn copy_via_wl_copy(
 ) -> Result<(), ClipError> {
     if let Some(rel) = clip.image_path.as_deref() {
         let bytes = fs::read(images_dir.join(rel))?;
-        let mut child = Command::new("wl-copy")
-            .arg("--type")
-            .arg("image/png")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(&bytes)?;
-        }
-        let out = child.wait_with_output()?;
-        if !out.status.success() {
-            return Err(ClipError::CommandFailed(
-                String::from_utf8_lossy(&out.stderr).trim().to_string(),
-            ));
-        }
-        return Ok(());
+        return run_detached_stdin_cmd("wl-copy", &["--type", "image/png"], &bytes);
     }
     let text = clip.text_content.as_deref().unwrap_or("");
     copy_text_via_wl_copy(text)
@@ -555,4 +541,27 @@ pub fn spawn_wl_paste_watcher(
     });
 
     Some(WlWatcherHandle { child })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::run_detached_stdin_cmd;
+
+    #[test]
+    fn detached_stdin_cmd_does_not_wait_for_forked_grandchild_stderr() {
+        let start = Instant::now();
+        let res = run_detached_stdin_cmd(
+            "sh",
+            &["-c", "cat >/dev/null; (sleep 3 &); exit 0"],
+            b"png-bytes",
+        );
+        assert!(res.is_ok(), "unexpected error: {res:?}");
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "waited {:?} for forked grandchild holding stderr",
+            start.elapsed()
+        );
+    }
 }

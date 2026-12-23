@@ -24,7 +24,7 @@ use cliprune::tray::{start_tray, update_tray};
 use cliprune::ui::{
     UiModel, build_demo_scenes, handle_key_event, now_ms, target_size_for_placement, view,
 };
-use rune::{App, AppSpec, ClipboardContent, ImageCache, Tx, Waker, WindowOptions};
+use rune::{App, AppSpec, ClipboardContent, ClipboardOffer, ImageCache, Tx, Waker, WindowOptions};
 
 fn default_data_dir() -> PathBuf {
     if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
@@ -347,8 +347,14 @@ fn run_daemon(show_on_start: bool) -> i32 {
                 .unwrap_or_else(|e| e.into_inner())
                 .mark(&clip.hash, now_ms());
             if clip.kind == ClipKind::Image {
-                if let Err(err) = copy_via_wl_copy(clip, &copy_images_dir, true) {
-                    eprintln!("cliprune: image copy failed: {err}");
+                if let Some(rel) = clip.image_path.as_deref() {
+                    match fs::read(copy_images_dir.join(rel)) {
+                        Ok(bytes) if !bytes.is_empty() => {
+                            tx.copy_formats(ClipboardOffer::new().mime("image/png", bytes));
+                        }
+                        Ok(_) => {}
+                        Err(err) => eprintln!("cliprune: image copy failed: {err}"),
+                    }
                 }
                 return;
             }
@@ -552,9 +558,6 @@ fn run_daemon(show_on_start: bool) -> i32 {
             IpcRequest::StackNext => {
                 let (tx_r, rx_r) = std::sync::mpsc::sync_channel(1);
                 let g = Arc::clone(&dispatch_guard);
-                let idir = dispatch_images.clone();
-                let ipc_next = Arc::clone(&dispatch_ipc);
-                let paste_guard = Arc::clone(&dispatch_paste_guard);
                 dispatch_handle.update(move |s, _| {
                     let res = match s.app.store.stack_pop_head() {
                         Ok(Some(clip)) => {
@@ -562,34 +565,40 @@ fn run_daemon(show_on_start: bool) -> i32 {
                             g.lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .mark(&clip.hash, now);
-                            let copy_res = copy_via_wl_copy(&clip, &idir, false);
                             let _ = s.app.refresh();
-                            if copy_res.is_ok()
-                                && s.app.settings.auto_paste == AutoPasteMode::Ydotool
-                            {
+                            let auto_paste = s.app.settings.auto_paste == AutoPasteMode::Ydotool;
+                            if auto_paste {
                                 s.app.mark_auto_paste(now);
-                                let server_opt = ipc_next
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .clone();
-                                let ydotool_ok = s.app.ydotool_ok;
-                                let guard_copy = Arc::clone(&paste_guard);
-                                thread::spawn(move || {
-                                    dispatch_auto_paste(server_opt, ydotool_ok, guard_copy, None);
-                                });
                             }
-                            match copy_res {
-                                Ok(()) => IpcResponse::ok_msg("copied next stack item"),
-                                Err(e) => IpcResponse::err(e.to_string()),
-                            }
+                            Ok(Some((clip, auto_paste, s.app.ydotool_ok)))
                         }
-                        Ok(None) => IpcResponse::ok_msg("stack empty"),
-                        Err(e) => IpcResponse::err(e.to_string()),
+                        Ok(None) => Ok(None),
+                        Err(e) => Err(e.to_string()),
                     };
                     let _ = tx_r.send(res);
                 });
-                rx_r.recv_timeout(Duration::from_secs(3))
-                    .unwrap_or_else(|_| IpcResponse::err("timeout"))
+                match rx_r.recv_timeout(Duration::from_secs(3)) {
+                    Ok(Ok(Some((clip, auto_paste, ydotool_ok)))) => {
+                        let copy_res = copy_via_wl_copy(&clip, &dispatch_images, false);
+                        if copy_res.is_ok() && auto_paste {
+                            let server_opt = dispatch_ipc
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            let guard_copy = Arc::clone(&dispatch_paste_guard);
+                            thread::spawn(move || {
+                                dispatch_auto_paste(server_opt, ydotool_ok, guard_copy, None);
+                            });
+                        }
+                        match copy_res {
+                            Ok(()) => IpcResponse::ok_msg("copied next stack item"),
+                            Err(e) => IpcResponse::err(e.to_string()),
+                        }
+                    }
+                    Ok(Ok(None)) => IpcResponse::ok_msg("stack empty"),
+                    Ok(Err(msg)) => IpcResponse::err(msg),
+                    Err(_) => IpcResponse::err("timeout"),
+                }
             }
             IpcRequest::Settings { activation_token } => {
                 dispatch_handle.update(|s, tx| {
