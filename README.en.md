@@ -61,12 +61,12 @@ A native GPU-rendered clipboard manager for Linux inspired by [Paste](https://pa
 
 ### Quick Install: Prebuilt GitHub Release
 
-Download `cliprune-v0.1.3-linux-x86_64.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/colabhoangbui2110/cliprune/releases/latest):
+Download `cliprune-v0.1.4-linux-x86_64.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/colabhoangbui2110/cliprune/releases/latest):
 
 ```bash
 sha256sum -c SHA256SUMS.txt
-tar -xzf cliprune-v0.1.3-linux-x86_64.tar.gz
-cd cliprune-v0.1.3-linux-x86_64
+tar -xzf cliprune-v0.1.4-linux-x86_64.tar.gz
+cd cliprune-v0.1.4-linux-x86_64
 mkdir -p "$HOME/.local/bin"
 install -m 755 cliprune "$HOME/.local/bin/cliprune"
 ./scripts/install-gnome-ext.sh   # GNOME Wayland only
