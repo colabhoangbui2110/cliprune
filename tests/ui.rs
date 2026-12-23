@@ -561,3 +561,32 @@ fn spotlight_row_selects_on_first_click_and_copies_on_second_click() {
         UiEffect::CopyAndHide { clip, .. } if clip.source_app.as_deref() == Some("Firefox")
     )));
 }
+
+#[test]
+fn card_and_preview_secret_toggle_buttons_work() {
+    let (_tmp, model) = make_model("secret-toggle-ui");
+    let env = Env { system_dark: true, scale: 1.0 };
+    let mut rt = Runtime::new(model, view, (1280.0, 560.0), env);
+    rt.frame(0.0);
+    assert!(!rt.state.app.clips[0].is_secret());
+
+    // Bottom Strip card button marks clip 0 as Secret.
+    rt.click("card-secret-0");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.app.clips[0].is_secret());
+    assert_eq!(rt.state.app.clips[0].secret_override, Some(true));
+
+    // Switch to Spotlight and unmark via preview-secret-toggle.
+    rt.update(|s, _| {
+        s.app.set_layout(LayoutKind::Spotlight);
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("preview-secret-toggle").is_some());
+    assert!(rt.find("preview-reveal-toggle").is_some());
+
+    rt.click("preview-secret-toggle");
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.app.clips[0].is_secret());
+    assert_eq!(rt.state.app.clips[0].secret_override, Some(false));
+    assert!(rt.find("preview-reveal-toggle").is_none());
+}

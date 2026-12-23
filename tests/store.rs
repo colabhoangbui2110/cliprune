@@ -449,3 +449,87 @@ fn search_supports_accentless_vietnamese_multitoken_and_ranking() {
     assert_eq!(cross_field.len(), 1);
     assert_eq!(cross_field[0].id, note.id);
 }
+
+#[test]
+fn secret_override_vault_source_and_schema_migration_work() {
+    let tmp = TempDir::new("secret-migration");
+    let db_path = tmp.0.join("cliprune.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE clips (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 hash TEXT NOT NULL UNIQUE,
+                 kind TEXT NOT NULL,
+                 text_content TEXT,
+                 html_content TEXT,
+                 image_path TEXT,
+                 image_width INTEGER,
+                 image_height INTEGER,
+                 byte_size INTEGER NOT NULL,
+                 source_app TEXT,
+                 source_app_id TEXT,
+                 preview_meta TEXT NOT NULL DEFAULT '',
+                 copied_at INTEGER NOT NULL
+             );
+             INSERT INTO clips (
+                 hash, kind, text_content, byte_size, source_app, preview_meta, copied_at
+             ) VALUES (
+                 'legacy-hash-1', 'text', 'legacy note', 11, 'Notes', '11 ký tự', 100
+             );",
+        )
+        .unwrap();
+    }
+
+    let store = Store::open(&tmp.0).unwrap();
+    let migrated = store.list_clips(&ClipQuery::default()).unwrap();
+    assert_eq!(migrated.len(), 1);
+    assert_eq!(migrated[0].text_content.as_deref(), Some("legacy note"));
+    assert_eq!(migrated[0].secret_override, None);
+    assert!(!migrated[0].is_secret());
+
+    let (vault_clip, _) = store
+        .insert_or_bump_clip(text_clip("hoang1234", 200, Some("Bitwarden")))
+        .unwrap();
+    assert!(vault_clip.is_secret());
+
+    let (auto_clip, _) = store
+        .insert_or_bump_clip(text_clip("P@ssw0rd!", 300, Some("Chrome")))
+        .unwrap();
+    assert!(auto_clip.is_secret());
+
+    let only_secret = store
+        .list_clips(&ClipQuery {
+            secret: SecretFilter::OnlySecret,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(only_secret.len(), 2);
+
+    // Override normal legacy note -> secret, and override auto-detected password -> non-secret.
+    store.set_clip_secret(migrated[0].id, Some(true)).unwrap();
+    store.set_clip_secret(auto_clip.id, Some(false)).unwrap();
+    drop(store);
+
+    let reopened = Store::open(&tmp.0).unwrap();
+    let legacy_after = reopened.get_clip(migrated[0].id).unwrap().unwrap();
+    assert_eq!(legacy_after.secret_override, Some(true));
+    assert!(legacy_after.is_secret());
+
+    let auto_after = reopened.get_clip(auto_clip.id).unwrap().unwrap();
+    assert_eq!(auto_after.secret_override, Some(false));
+    assert!(!auto_after.is_secret());
+
+    // Stack push/list/pop use shifted column index 14 for si.position.
+    let pos = reopened.stack_push(legacy_after.id).unwrap();
+    let stack = reopened.stack_list().unwrap();
+    assert_eq!(stack.len(), 1);
+    assert_eq!(stack[0].id, legacy_after.id);
+    assert_eq!(stack[0].stack_position, Some(pos));
+    assert_eq!(stack[0].secret_override, Some(true));
+
+    let popped = reopened.stack_pop_position(pos).unwrap().unwrap();
+    assert_eq!(popped.id, legacy_after.id);
+    assert_eq!(popped.stack_position, Some(pos));
+    assert_eq!(popped.secret_override, Some(true));
+}

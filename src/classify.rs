@@ -497,6 +497,249 @@ fn mask_line(line: &str) -> (String, bool) {
     (out, changed)
 }
 
+const VAULT_SOURCE_TOKENS: &[&str] = &[
+    "keepass",
+    "bitwarden",
+    "1password",
+    "protonpass",
+    "proton pass",
+    "proton-pass",
+    "enpass",
+    "dashlane",
+    "lastpass",
+    "nordpass",
+    "authy",
+    "ente auth",
+    "ente-auth",
+    "seahorse",
+    "world.secrets",
+    "gnome-secrets",
+];
+
+pub fn is_secret_source_app(source_app: Option<&str>, source_app_id: Option<&str>) -> bool {
+    for raw in [source_app, source_app_id].into_iter().flatten() {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            continue;
+        }
+        let stripped = lower.strip_suffix(".desktop").unwrap_or(&lower);
+        if matches!(stripped, "secrets" | "passwords and keys") {
+            return true;
+        }
+        if VAULT_SOURCE_TOKENS.iter().any(|tok| lower.contains(tok)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn shannon_entropy(s: &str) -> f64 {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return 0.0;
+    }
+    let mut freq = [0u32; 128];
+    for &b in bytes {
+        if (b as usize) < 128 {
+            freq[b as usize] += 1;
+        }
+    }
+    let len = bytes.len() as f64;
+    let mut h = 0.0;
+    for &count in &freq {
+        if count > 0 {
+            let p = count as f64 / len;
+            h -= p * p.log2();
+        }
+    }
+    h
+}
+
+fn looks_like_email(s: &str) -> bool {
+    let Some((local, domain)) = s.split_once('@') else {
+        return false;
+    };
+    if domain.contains('@') || local.is_empty() || domain.is_empty() {
+        return false;
+    }
+    if !local
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+    {
+        return false;
+    }
+    if !domain
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        return false;
+    }
+    let Some((_, tld)) = domain.rsplit_once('.') else {
+        return false;
+    };
+    (2..=12).contains(&tld.len()) && tld.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+fn looks_like_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (i, &ch) in b.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if ch != b'-' {
+                return false;
+            }
+        } else if !ch.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn looks_like_iso_timestamp(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 19 {
+        return false;
+    }
+    b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+        && matches!(b[10], b'T' | b't')
+        && b[11..13].iter().all(u8::is_ascii_digit)
+        && b[13] == b':'
+        && b[14..16].iter().all(u8::is_ascii_digit)
+        && b[16] == b':'
+        && b[17..19].iter().all(u8::is_ascii_digit)
+}
+
+fn looks_like_all_caps_env(s: &str) -> bool {
+    let Some((lhs, rhs)) = s.split_once('=') else {
+        return false;
+    };
+    !rhs.is_empty()
+        && lhs.len() >= 2
+        && lhs.as_bytes()[0].is_ascii_uppercase()
+        && lhs
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn looks_like_simple_call(s: &str) -> bool {
+    if !s.ends_with(')') {
+        return false;
+    }
+    let Some((ident, rest)) = s.split_once('(') else {
+        return false;
+    };
+    if ident.is_empty() || rest.is_empty() {
+        return false;
+    }
+    let first = ident.as_bytes()[0];
+    (first.is_ascii_alphabetic() || first == b'_')
+        && ident
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
+}
+
+fn is_password_symbol(b: u8) -> bool {
+    !b.is_ascii_alphanumeric() && !matches!(b, b'-' | b'_' | b'.' | b':' | b'/')
+}
+
+pub fn looks_like_standalone_password(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.contains('\n')
+        || trimmed.chars().any(char::is_whitespace)
+        || !trimmed.is_ascii()
+        || !(8..=64).contains(&trimmed.len())
+        || !trimmed.bytes().all(|b| (0x21..=0x7e).contains(&b))
+    {
+        return false;
+    }
+    if parse_color_rgba(trimmed).is_some()
+        || trimmed.contains("://")
+        || extract_domain(trimmed).is_some()
+        || looks_like_email(trimmed)
+        || looks_like_uuid(trimmed)
+        || looks_like_iso_timestamp(trimmed)
+        || looks_like_all_caps_env(trimmed)
+        || looks_like_simple_call(trimmed)
+        || trimmed.starts_with('/')
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed.starts_with("~/")
+        || trimmed.starts_with("--")
+        || trimmed.contains('\\')
+        || trimmed.bytes().filter(|&b| b == b'/').count() >= 2
+        || trimmed.ends_with(';')
+        || trimmed.contains("::")
+        || trimmed.contains("=>")
+        || trimmed.contains("->")
+        || trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return false;
+    }
+
+    let mut has_lower = false;
+    let mut has_upper = false;
+    let mut has_digit = false;
+    let mut has_pwd_sym = false;
+    let mut alpha_count = 0usize;
+    for &b in trimmed.as_bytes() {
+        if b.is_ascii_lowercase() {
+            has_lower = true;
+            alpha_count += 1;
+        } else if b.is_ascii_uppercase() {
+            has_upper = true;
+            alpha_count += 1;
+        } else if b.is_ascii_digit() {
+            has_digit = true;
+        } else if is_password_symbol(b) {
+            has_pwd_sym = true;
+        }
+    }
+    let h = shannon_entropy(trimmed);
+    let classes =
+        usize::from(has_lower) + usize::from(has_upper) + usize::from(has_digit) + usize::from(has_pwd_sym);
+
+    if has_pwd_sym {
+        return alpha_count >= 2 && classes >= 3 && h >= 2.7;
+    }
+
+    if trimmed.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        if trimmed.len() < 10 || !(has_lower && has_upper && has_digit) || h < 3.25 {
+            return false;
+        }
+        let no_trailing_digits = trimmed.trim_end_matches(|c: char| c.is_ascii_digit());
+        if !no_trailing_digits.bytes().any(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let mut transitions = 0usize;
+        let class_of = |b: u8| {
+            if b.is_ascii_lowercase() {
+                0u8
+            } else if b.is_ascii_uppercase() {
+                1u8
+            } else {
+                2u8
+            }
+        };
+        let mut prev = class_of(trimmed.as_bytes()[0]);
+        for &b in &trimmed.as_bytes()[1..] {
+            let cur = class_of(b);
+            if cur != prev {
+                transitions += 1;
+                prev = cur;
+            }
+        }
+        return transitions >= 5;
+    }
+
+    false
+}
+
 pub fn is_sensitive_text(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -505,7 +748,10 @@ pub fn is_sensitive_text(text: &str) -> bool {
     if trimmed.contains("-----BEGIN ") && trimmed.contains("PRIVATE KEY-----") {
         return true;
     }
-    trimmed.lines().any(|line| mask_line(line).1)
+    if trimmed.lines().any(|line| mask_line(line).1) {
+        return true;
+    }
+    !trimmed.contains('\n') && looks_like_standalone_password(trimmed)
 }
 
 pub fn mask_sensitive_text(text: &str) -> String {
@@ -516,6 +762,9 @@ pub fn mask_sensitive_text(text: &str) -> String {
             .find(|l| l.contains("-----BEGIN "))
             .unwrap_or("-----BEGIN PRIVATE KEY-----");
         return format!("{header}\n•••••••••••• (đã che private key)");
+    }
+    if !trimmed.contains('\n') && !mask_line(trimmed).1 && looks_like_standalone_password(trimmed) {
+        return "••••••••".to_string();
     }
     text.lines()
         .map(|line| mask_line(line).0)

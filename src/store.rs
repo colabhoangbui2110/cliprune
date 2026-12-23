@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::classify::{ClipKind, is_sensitive_text, search_match_score, source_display_name};
+use crate::classify::{
+    ClipKind, is_secret_source_app, is_sensitive_text, search_match_score, source_display_name,
+};
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -232,6 +234,26 @@ pub struct Clip {
     pub copied_at: i64,
     pub pinboard_ids: Vec<i64>,
     pub stack_position: Option<i64>,
+    pub secret_override: Option<bool>,
+}
+
+impl Clip {
+    pub fn is_secret(&self) -> bool {
+        if let Some(forced) = self.secret_override {
+            return forced;
+        }
+        if self.kind == ClipKind::Image {
+            return false;
+        }
+        self.text_content.as_deref().is_some_and(|t| {
+            !t.trim().is_empty()
+                && (is_sensitive_text(t)
+                    || is_secret_source_app(
+                        self.source_app.as_deref(),
+                        self.source_app_id.as_deref(),
+                    ))
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -371,11 +393,12 @@ fn row_to_clip(row: &rusqlite::Row<'_>, stack_position: Option<i64>) -> rusqlite
         copied_at: row.get(12)?,
         pinboard_ids: Vec::new(),
         stack_position,
+        secret_override: row.get::<_, Option<i64>>(13)?.map(|v| v != 0),
     })
 }
 
 const CLIP_COLS: &str = "c.id, c.hash, c.kind, c.text_content, c.html_content, c.image_path, \
-    c.image_width, c.image_height, c.byte_size, c.source_app, c.source_app_id, c.preview_meta, c.copied_at";
+    c.image_width, c.image_height, c.byte_size, c.source_app, c.source_app_id, c.preview_meta, c.copied_at, c.secret_override";
 
 impl Store {
     pub fn open(data_dir: &Path) -> Result<Self, StoreError> {
@@ -408,7 +431,8 @@ impl Store {
                  source_app TEXT,
                  source_app_id TEXT,
                  preview_meta TEXT NOT NULL DEFAULT '',
-                 copied_at INTEGER NOT NULL
+                 copied_at INTEGER NOT NULL,
+                 secret_override INTEGER
              );
              CREATE INDEX IF NOT EXISTS idx_clips_copied_at ON clips(copied_at DESC);
              CREATE INDEX IF NOT EXISTS idx_clips_kind ON clips(kind);
@@ -439,9 +463,22 @@ impl Store {
             data_dir: data_dir.to_path_buf(),
             images_dir,
         };
+        store.migrate_schema()?;
         store.seed_defaults_once()?;
         let _ = store.data_dir.as_path();
         Ok(store)
+    }
+
+    fn migrate_schema(&self) -> Result<(), StoreError> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(clips)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if !cols.iter().any(|c| c == "secret_override") {
+            self.conn
+                .execute("ALTER TABLE clips ADD COLUMN secret_override INTEGER", [])?;
+        }
+        Ok(())
     }
 
     fn seed_defaults_once(&self) -> Result<(), StoreError> {
@@ -707,10 +744,10 @@ impl Store {
         match query.secret {
             SecretFilter::All => {}
             SecretFilter::OnlySecret => {
-                clips.retain(|c| c.text_content.as_deref().is_some_and(is_sensitive_text));
+                clips.retain(Clip::is_secret);
             }
             SecretFilter::HideSecret => {
-                clips.retain(|c| !c.text_content.as_deref().is_some_and(is_sensitive_text));
+                clips.retain(|c| !c.is_secret());
             }
         }
 
@@ -793,6 +830,14 @@ impl Store {
         self.conn
             .execute("DELETE FROM clips WHERE id = ?1", params![clip_id])?;
         self.gc_orphan_images()?;
+        Ok(())
+    }
+
+    pub fn set_clip_secret(&self, clip_id: i64, secret: Option<bool>) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE clips SET secret_override = ?1 WHERE id = ?2",
+            params![secret.map(i64::from), clip_id],
+        )?;
         Ok(())
     }
 
@@ -927,7 +972,7 @@ impl Store {
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([], |r| {
-            let pos: i64 = r.get(13)?;
+            let pos: i64 = r.get(14)?;
             row_to_clip(r, Some(pos))
         })?;
         let mut out = Vec::new();
@@ -962,7 +1007,7 @@ impl Store {
         let clip = self
             .conn
             .query_row(&sql, params![position], |r| {
-                let pos: i64 = r.get(13)?;
+                let pos: i64 = r.get(14)?;
                 row_to_clip(r, Some(pos))
             })
             .optional()?;

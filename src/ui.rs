@@ -326,11 +326,16 @@ fn relative_time(copied_at_ms: i64, now: i64) -> String {
 
 fn display_text_for_clip(s: &UiModel, clip: &Clip) -> (String, bool) {
     let raw = clip.text_content.as_deref().unwrap_or("");
-    if s.app.settings.auto_mask && is_sensitive_text(raw) {
+    if s.app.settings.auto_mask && clip.is_secret() {
         if s.app.is_revealed(clip.id) {
             return (raw.to_string(), false);
         }
-        return (mask_sensitive_text(raw), true);
+        let masked = if is_sensitive_text(raw) {
+            mask_sensitive_text(raw)
+        } else {
+            "••••••••••••".to_string()
+        };
+        return (masked, true);
     }
     (raw.to_string(), false)
 }
@@ -1077,10 +1082,7 @@ fn clip_card(s: &UiModel, idx: usize, clip: &Clip, p: Palette, mode: CardMode, n
     };
     let src_name =
         source_display_name(clip.source_app.as_deref(), clip.source_app_id.as_deref());
-    let is_sensitive = clip
-        .text_content
-        .as_deref()
-        .is_some_and(is_sensitive_text);
+    let is_sensitive = clip.is_secret();
     let is_masked =
         s.app.settings.auto_mask && is_sensitive && !s.app.is_revealed(clip.id);
     let base_title = if is_masked {
@@ -1111,9 +1113,49 @@ fn clip_card(s: &UiModel, idx: usize, clip: &Clip, p: Palette, mode: CardMode, n
                     .on_press(move |m: &mut UiModel| m.app.delete_clip_at(idx, now_ms())),
             )
     } else {
-        row()
-            .gap(3.0)
-            .center_y()
+        let mut actions = row().gap(3.0).center_y();
+        if clip.kind != ClipKind::Image {
+            let secret_amber = hex_or("#f59e0b", p.accent);
+            actions = actions.child(
+                el().key(format!("card-secret-{idx}"))
+                    .role("button")
+                    .label(if is_sensitive {
+                        "Bỏ đánh dấu Secret"
+                    } else {
+                        "Đánh dấu Secret"
+                    })
+                    .px(5.0)
+                    .py(2.0)
+                    .radius(4.0)
+                    .fill(if is_sensitive {
+                        rgba(0.96, 0.62, 0.04, 0.18)
+                    } else {
+                        p.pill
+                    })
+                    .border(
+                        1.0,
+                        if is_sensitive {
+                            secret_amber
+                        } else {
+                            Color::TRANSPARENT
+                        },
+                    )
+                    .hover_fill(if is_sensitive {
+                        rgba(0.96, 0.62, 0.04, 0.30)
+                    } else {
+                        p.pill_hover
+                    })
+                    .on_press(move |m: &mut UiModel| {
+                        m.app.toggle_clip_secret(clip_id, now_ms());
+                    })
+                    .child(
+                        text(if is_sensitive { "🔒" } else { "🔓" })
+                            .font(TextStyle::new(10.0, 600.0))
+                            .color(if is_sensitive { secret_amber } else { p.muted }),
+                    ),
+            );
+        }
+        actions
             .child(
                 card_mini_btn(format!("card-pin-{idx}"), "Pin", p, false).on_press(
                     move |m: &mut UiModel, tx: &mut Tx| {
@@ -1417,10 +1459,7 @@ fn preview_pane(s: &UiModel, p: Palette, now: i64, is_quick_look: bool) -> El {
     let idx = s.app.selected_index;
     let clip_id = clip.id;
     let hc = kind_color(clip.kind);
-    let is_sensitive = clip
-        .text_content
-        .as_deref()
-        .is_some_and(is_sensitive_text);
+    let is_sensitive = clip.is_secret();
     let (display_text, is_masked) = display_text_for_clip(s, clip);
     let full_body: El = match clip.kind {
         ClipKind::Image => {
@@ -1601,6 +1640,21 @@ fn preview_pane(s: &UiModel, p: Palette, now: i64, is_quick_look: bool) -> El {
     let mut header_right = row()
         .gap(6.0)
         .center_y();
+    if clip.kind != ClipKind::Image {
+        let secret_amber = hex_or("#f59e0b", p.accent);
+        header_right = header_right.child(
+            pill_button_h(
+                "preview-secret-toggle",
+                if is_sensitive { "🔒 Secret" } else { "🔓 Secret" },
+                is_sensitive,
+                secret_amber,
+                p,
+                22.0,
+                10.5,
+            )
+            .on_press(move |m: &mut UiModel| m.app.toggle_clip_secret(clip_id, now_ms())),
+        );
+    }
     if is_sensitive && s.app.settings.auto_mask {
         header_right = header_right.child(
             pill_button_h(

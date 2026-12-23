@@ -160,3 +160,78 @@ fn folds_vietnamese_diacritics_and_scores_search_matches() {
     assert!(search_match_score("thêm", &["lưu ý thêm"]).is_some());
     assert!(search_match_score("sqlite them", &["lưu ý thêm trong SQLite"]).is_some());
 }
+
+#[test]
+fn detects_standalone_passwords_and_vault_sources_without_false_positives() {
+    use cliprune::classify::{
+        is_secret_source_app, is_sensitive_text, looks_like_standalone_password,
+        mask_sensitive_text,
+    };
+
+    for pwd in [
+        "P@ssw0rd!",
+        "MyP@ss123!",
+        "Tr0ub4dor&3",
+        "k9$Lm2!pQ8xR",
+        "s3cr3t#2026",
+        "xK9mP2vQ7rT4",
+        "W8nR4pL2mK",
+        "aB3dE6gH9jK2mN5p",
+        "P@ssw0rd2026!\n",
+    ] {
+        assert!(
+            looks_like_standalone_password(pwd),
+            "expected standalone password: {pwd:?}"
+        );
+        assert!(is_sensitive_text(pwd), "expected sensitive: {pwd:?}");
+    }
+    assert_eq!(mask_sensitive_text("P@ssw0rd!"), "••••••••");
+
+    for benign in [
+        "Hoang.Bui123@company.com",
+        "550e8400-e29b-41d4-a716-446655440000",
+        "13e2db37aa1bdf33641746274a07490f",
+        "HelloWorld2026",
+        "Base64Encoder",
+        "LAP60947-hoangbm2",
+        "cliprune-v0.1.2-linux-x86_64.tar.gz",
+        "ubuntu:24.04",
+        "LANG=en_US.UTF-8",
+        "2026-12-23T11:19:12+07:00",
+        "Aa1!Aa1!",
+        "run(arg123)",
+        "/home/user/ClipRune-v0.1.2/file.rs",
+        "multiline\nP@ssw0rd!",
+    ] {
+        assert!(
+            !looks_like_standalone_password(benign),
+            "unexpected password match: {benign:?}"
+        );
+    }
+
+    for (app, id) in [
+        (Some("Bitwarden"), None),
+        (Some("1Password"), Some("1password.desktop")),
+        (Some("KeePassXC"), None),
+        (Some("Proton Pass"), None),
+        (None, Some("org.gnome.seahorse.Application.desktop")),
+        (None, Some("org.gnome.World.Secrets.desktop")),
+        (Some("Secrets"), None),
+    ] {
+        assert!(
+            is_secret_source_app(app, id),
+            "expected vault source: ({app:?}, {id:?})"
+        );
+    }
+    for (app, id) in [
+        (Some("Compass"), None),
+        (Some("VS Code"), Some("code.desktop")),
+        (Some("Google Chrome"), Some("google-chrome.desktop")),
+        (Some("Warp"), Some("dev.warp.Warp.desktop")),
+    ] {
+        assert!(
+            !is_secret_source_app(app, id),
+            "unexpected vault source: ({app:?}, {id:?})"
+        );
+    }
+}

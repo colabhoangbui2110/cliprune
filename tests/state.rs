@@ -565,3 +565,37 @@ fn auto_paste_suppresses_toggle_within_window_and_allows_after() {
     st.visible = true;
     assert!(!st.should_suppress_toggle(1100));
 }
+
+#[test]
+fn toggle_clip_secret_updates_filter_clears_reveal_and_sets_toast() {
+    let (_tmp, mut st) = make_state("toggle-secret");
+    st.on_ingest(new_text("my-passphrase-clip", 100), 100)
+        .unwrap();
+    let id = st.clips[0].id;
+    assert!(!st.clips[0].is_secret());
+
+    // Simulate revealed state, then mark as Secret -> reveal cleared and filter matches.
+    st.toggle_reveal(id);
+    assert!(st.is_revealed(id));
+
+    st.toggle_clip_secret(id, 200);
+    assert!(!st.is_revealed(id));
+    assert!(st.clips[0].is_secret());
+    assert_eq!(st.clips[0].secret_override, Some(true));
+    assert_eq!(
+        st.toast.as_ref().map(|(m, _)| m.as_str()),
+        Some("Đã đánh dấu Secret")
+    );
+
+    st.toggle_secret_only();
+    assert_eq!(st.clips.len(), 1);
+    assert_eq!(st.clips[0].id, id);
+
+    // Toggle off -> removed from OnlySecret filter immediately.
+    st.toggle_clip_secret(id, 300);
+    assert!(st.clips.is_empty());
+    assert_eq!(
+        st.toast.as_ref().map(|(m, _)| m.as_str()),
+        Some("Đã bỏ đánh dấu Secret")
+    );
+}

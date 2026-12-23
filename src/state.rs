@@ -395,6 +395,36 @@ impl AppState {
         }
     }
 
+    pub fn toggle_clip_secret(&mut self, clip_id: i64, now_ms: i64) {
+        let clip_opt = self
+            .clips
+            .iter()
+            .find(|c| c.id == clip_id)
+            .cloned()
+            .or_else(|| self.store.get_clip(clip_id).ok().flatten());
+        let Some(clip) = clip_opt else {
+            return;
+        };
+        if clip.kind == ClipKind::Image || clip.text_content.is_none() {
+            return;
+        }
+        let next = !clip.is_secret();
+        if self.store.set_clip_secret(clip_id, Some(next)).is_ok() {
+            if next {
+                self.revealed_clip_ids.remove(&clip_id);
+            }
+            let _ = self.refresh();
+            self.set_toast(
+                if next {
+                    "Đã đánh dấu Secret"
+                } else {
+                    "Đã bỏ đánh dấu Secret"
+                },
+                now_ms,
+            );
+        }
+    }
+
     pub fn set_auto_mask(&mut self, enabled: bool) {
         self.settings.auto_mask = enabled;
         self.revealed_clip_ids.clear();
