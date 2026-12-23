@@ -61,12 +61,12 @@ A native GPU-rendered clipboard manager for Linux inspired by [Paste](https://pa
 
 ### Quick Install: Prebuilt GitHub Release
 
-Download `cliprune-v0.1.4-linux-x86_64.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/colabhoangbui2110/cliprune/releases/latest):
+Download `cliprune-v0.1.5-linux-x86_64.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/colabhoangbui2110/cliprune/releases/latest):
 
 ```bash
 sha256sum -c SHA256SUMS.txt
-tar -xzf cliprune-v0.1.4-linux-x86_64.tar.gz
-cd cliprune-v0.1.4-linux-x86_64
+tar -xzf cliprune-v0.1.5-linux-x86_64.tar.gz
+cd cliprune-v0.1.5-linux-x86_64
 mkdir -p "$HOME/.local/bin"
 install -m 755 cliprune "$HOME/.local/bin/cliprune"
 ./scripts/install-gnome-ext.sh   # GNOME Wayland only
@@ -227,21 +227,26 @@ cliprune quit                      # Stop daemon cleanly
 | Shortcut | Action |
 | --- | --- |
 | `←` / `→` (Bottom Strip, horizontal Dock) or `↑` / `↓` (Spotlight, vertical Dock) | Move selection |
-| `Enter` | Copy selected item (in `Stack`: pop FIFO `#1`; with multi-select: merge copy) and hide |
+| `Home` / `End` / `PageUp` / `PageDown` | Jump to start/end or scroll ±5 items (when search is not focused) |
+| `Enter` | Copy selected item (in `Stack`: pop FIFO `#1`; with multi-select: merge copy; inside search or modal inputs: quick confirm/submit) |
 | `Shift+Enter` | Copy as plain text and hide |
 | `Alt+1..9` | Quick-copy slot 1–9 and hide |
 | `Space` / `Ctrl+Space` | Toggle Quick Look preview |
 | `Tab` / `Shift+Tab` | Cycle `History` → Pinboards → `Stack` |
-| `/` or `Ctrl+F` | Focus search input |
+| `Ctrl+1..9` | Jump directly to tab (`Ctrl+1` History, `Ctrl+2..8` Pinboards, `Ctrl+9` Stack) |
+| `Ctrl+F` | Two-way toggle search focus (keeps current query); `/` focuses search only; type any printable key for Type-to-search; `↓` exits search in Bottom Strip / horizontal Dock |
+| `Ctrl+H` | Toggle Secret flag on the selected card |
+| `Ctrl+Shift+L` | Toggle quick `Secret only` filter |
+| `Ctrl+Shift+P` | Pause / resume clipboard recording |
 | `Ctrl+L` | Open / close Advanced Filters modal |
 | `Ctrl+M` | Toggle selected card in multi-select merge mode |
 | `Ctrl+P` | Open Pin-to-Pinboard picker / manager |
 | `Ctrl+S` | Push selected item to Paste Stack |
 | `Ctrl+Shift+S` | Toggle automatic Paste Stack recording |
 | `Shift+Arrows` | Reorder item in Paste Stack |
-| `Delete` | Delete clip (`History`), unpin (`Pinboard`), or remove slot (`Stack`) |
+| `Delete` | Delete clip (`History`), unpin (`Pinboard`), or remove slot (`Stack`) (guarded while search is focused) |
 | `Ctrl+,` or `Ctrl+K` | Open / close Settings |
-| `Esc` | Unwind: Pin picker → Settings → Filters → Quick Look → Clear multi-select → Clear search → Hide |
+| `Esc` | Unwind: Pin picker → Settings → Filters → Quick Look → Clear multi-select → Clear search → Unfocus empty search → Hide |
 
 ---
 

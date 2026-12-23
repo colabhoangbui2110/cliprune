@@ -60,12 +60,12 @@ Trình quản lý clipboard native cho Linux, render bằng GPU và lấy cảm 
 
 ### Cách nhanh: Tải bản build sẵn từ GitHub Releases
 
-Tải `cliprune-v0.1.4-linux-x86_64.tar.gz` và `SHA256SUMS.txt` tại [GitHub Releases](https://github.com/colabhoangbui2110/cliprune/releases/latest):
+Tải `cliprune-v0.1.5-linux-x86_64.tar.gz` và `SHA256SUMS.txt` tại [GitHub Releases](https://github.com/colabhoangbui2110/cliprune/releases/latest):
 
 ```bash
 sha256sum -c SHA256SUMS.txt
-tar -xzf cliprune-v0.1.4-linux-x86_64.tar.gz
-cd cliprune-v0.1.4-linux-x86_64
+tar -xzf cliprune-v0.1.5-linux-x86_64.tar.gz
+cd cliprune-v0.1.5-linux-x86_64
 mkdir -p "$HOME/.local/bin"
 install -m 755 cliprune "$HOME/.local/bin/cliprune"
 ./scripts/install-gnome-ext.sh   # Chỉ cần trên GNOME Wayland
@@ -225,21 +225,26 @@ cliprune quit                      # Dừng daemon sạch sẽ
 | Phím tắt | Chức năng |
 | --- | --- |
 | `←` / `→` (Bottom Strip, Dock ngang) hoặc `↑` / `↓` (Spotlight, Dock dọc) | Di chuyển chọn thẻ |
-| `Enter` | Copy mục đang chọn (trong `Stack`: lấy mục `#1` FIFO; khi đang chọn nhiều thẻ: copy gộp) và ẩn bảng |
+| `Home` / `End` / `PageUp` / `PageDown` | Nhảy đầu/cuối danh sách hoặc cuộn nhanh ±5 thẻ (khi không focus ô tìm kiếm) |
+| `Enter` | Copy mục đang chọn (trong `Stack`: lấy mục `#1` FIFO; khi đang chọn nhiều thẻ: copy gộp; trong ô tìm kiếm / modal: xác nhận nhanh) |
 | `Shift+Enter` | Copy dạng văn bản thuần (Plain text) và ẩn bảng |
 | `Alt+1..9` | Copy nhanh vị trí 1–9 và ẩn bảng |
 | `Space` / `Ctrl+Space` | Bật / tắt khung xem trước Quick Look |
 | `Tab` / `Shift+Tab` | Chuyển lần lượt giữa `History` → các Pinboard → `Stack` |
-| `/` hoặc `Ctrl+F` | Focus ô tìm kiếm |
+| `Ctrl+1..9` | Nhảy thẳng tab (`Ctrl+1` History, `Ctrl+2..8` Pinboard, `Ctrl+9` Stack) |
+| `Ctrl+F` | Bật/tắt focus ô tìm kiếm 2 chiều (giữ nguyên từ khóa đang lọc); `/` chỉ focus tìm kiếm; gõ ký tự bất kỳ để tự tìm (Type-to-search); `↓` trong Bottom Strip / Dock ngang để thoát ô tìm kiếm |
+| `Ctrl+H` | Bật / tắt đánh dấu Secret cho thẻ đang chọn |
+| `Ctrl+Shift+L` | Bật / tắt lọc nhanh chỉ hiện mục Secret |
+| `Ctrl+Shift+P` | Tạm dừng / tiếp tục ghi clipboard |
 | `Ctrl+L` | Mở / đóng hộp thoại Bộ lọc nâng cao |
 | `Ctrl+M` | Chọn / bỏ chọn thẻ hiện tại để copy gộp nhiều thẻ |
 | `Ctrl+P` | Mở hộp thoại ghim / quản lý Pinboard |
 | `Ctrl+S` | Đưa thẻ đang chọn vào Paste Stack |
 | `Ctrl+Shift+S` | Bật / tắt tự gom mục copy mới vào Paste Stack |
 | `Shift+Phím mũi tên` | Đổi thứ tự thẻ trong Paste Stack |
-| `Delete` | Xóa clip (`History`), bỏ ghim (`Pinboard`), hoặc gỡ khỏi `Stack` |
+| `Delete` | Xóa clip (`History`), bỏ ghim (`Pinboard`), hoặc gỡ khỏi `Stack` (bị chặn khi đang focus ô tìm kiếm) |
 | `Ctrl+,` hoặc `Ctrl+K` | Mở / đóng Settings |
-| `Esc` | Đóng lần lượt: Pin picker → Settings → Bộ lọc → Quick Look → Bỏ chọn nhiều thẻ → Xóa từ khóa tìm kiếm → Ẩn bảng |
+| `Esc` | Đóng lần lượt: Pin picker → Settings → Bộ lọc → Quick Look → Bỏ chọn nhiều thẻ → Xóa từ khóa tìm kiếm → Bỏ focus ô tìm kiếm rỗng → Ẩn bảng |
 
 ---
 
