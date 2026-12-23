@@ -83,9 +83,42 @@ function hasMime(mimes, target) {
 
 function pickMime(mimes, target) {
     const lower = target.toLowerCase();
-    return mimes.find(m => m.toLowerCase() === lower)
+    return mimes.find(m => m === target)
+        || mimes.find(m => m.toLowerCase() === lower)
         || mimes.find(m => m.toLowerCase().startsWith(`${lower};`))
         || null;
+}
+
+function collectTextMimes(mimes) {
+    const preferred = [
+        'text/plain;charset=utf-8',
+        'text/plain',
+        'UTF8_STRING',
+        'STRING',
+    ];
+    const out = [];
+    const add = (m) => {
+        if (m && !out.includes(m))
+            out.push(m);
+    };
+    for (const target of preferred) {
+        for (const m of mimes) {
+            if (m === target)
+                add(m);
+        }
+    }
+    for (const target of preferred) {
+        const lower = target.toLowerCase();
+        for (const m of mimes) {
+            if (m.toLowerCase() === lower)
+                add(m);
+        }
+    }
+    for (const m of mimes) {
+        if (m.toLowerCase().startsWith('text/plain;'))
+            add(m);
+    }
+    return out;
 }
 
 export default class ClipRuneBridgeExtension extends Extension {
@@ -677,14 +710,19 @@ export default class ClipRuneBridgeExtension extends Extension {
         }
 
         if (hasText) {
-            const txtMime = pickMime(mimeTypes, 'text/plain;charset=utf-8')
-                || pickMime(mimeTypes, 'text/plain')
-                || pickMime(mimeTypes, 'UTF8_STRING')
-                || pickMime(mimeTypes, 'STRING');
-            const raw = txtMime ? await this._transferMime(txtMime, MAX_TEXT_BYTES) : null;
-            if (!raw || raw.length === 0)
+            let text = null;
+            for (const mime of collectTextMimes(mimeTypes)) {
+                const raw = await this._transferMime(mime, MAX_TEXT_BYTES);
+                if (!raw || raw.length === 0)
+                    continue;
+                const decoded = TEXT_DECODER.decode(raw);
+                if (decoded.trim().length > 0) {
+                    text = decoded;
+                    break;
+                }
+            }
+            if (text === null)
                 return;
-            const text = TEXT_DECODER.decode(raw);
             let html = null;
             if (hasMime(mimeTypes, 'text/html')) {
                 const htmlMime = pickMime(mimeTypes, 'text/html');

@@ -51,9 +51,48 @@ pub enum CaptureMime {
 }
 
 fn has_mime(mime_types: &[String], target: &str) -> bool {
-    mime_types
-        .iter()
-        .any(|m| m.eq_ignore_ascii_case(target) || m.starts_with(&format!("{target};")))
+    mime_types.iter().any(|m| {
+        m.eq_ignore_ascii_case(target)
+            || m.split_once(';')
+                .is_some_and(|(base, _)| base.eq_ignore_ascii_case(target))
+    })
+}
+
+pub fn text_mime_candidates(mime_types: &[String]) -> Vec<String> {
+    const PREFERRED: &[&str] = &[
+        "text/plain;charset=utf-8",
+        "text/plain",
+        "UTF8_STRING",
+        "STRING",
+    ];
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |m: &str| {
+        if !out.iter().any(|existing| existing == m) {
+            out.push(m.to_string());
+        }
+    };
+    for target in PREFERRED {
+        for m in mime_types {
+            if m == target {
+                push_unique(m);
+            }
+        }
+    }
+    for target in PREFERRED {
+        for m in mime_types {
+            if m.eq_ignore_ascii_case(target) {
+                push_unique(m);
+            }
+        }
+    }
+    for m in mime_types {
+        if m.split_once(';')
+            .is_some_and(|(base, _)| base.eq_ignore_ascii_case("text/plain"))
+        {
+            push_unique(m);
+        }
+    }
+    out
 }
 
 pub fn select_capture_mime(mime_types: &[String], secret_hint_value: Option<&str>) -> CaptureMime {
@@ -482,36 +521,33 @@ pub fn spawn_wl_paste_watcher(
                     }
                 }
                 CaptureMime::Text { has_html } => {
-                    let text_mime = if has_mime(&mime_types, "text/plain;charset=utf-8") {
-                        "text/plain;charset=utf-8"
-                    } else {
-                        "text/plain"
-                    };
-                    if let Some(bytes) = wl_paste_bytes(text_mime, MAX_IMAGE_BYTES) {
-                        let text = String::from_utf8_lossy(&bytes).into_owned();
-                        if !text.trim().is_empty() {
-                            let html = if has_html {
-                                wl_paste_bytes("text/html", MAX_IMAGE_BYTES)
-                                    .map(|b| String::from_utf8_lossy(&b).into_owned())
-                                    .filter(|h| !h.trim().is_empty())
-                            } else {
-                                None
-                            };
-                            let classified = classify_text(&text);
-                            on_event(NewClip {
-                                hash: sha256_hex(text.as_bytes()),
-                                kind: classified.kind,
-                                text_content: Some(text),
-                                html_content: html,
-                                image_bytes: None,
-                                image_width: None,
-                                image_height: None,
-                                source_app: None,
-                                source_app_id: None,
-                                preview_meta: classified.preview_meta,
-                                copied_at: now_unix_ms(),
-                            });
-                        }
+                    let text = text_mime_candidates(&mime_types).into_iter().find_map(|mime| {
+                        let bytes = wl_paste_bytes(&mime, MAX_IMAGE_BYTES)?;
+                        let decoded = String::from_utf8_lossy(&bytes).into_owned();
+                        (!decoded.trim().is_empty()).then_some(decoded)
+                    });
+                    if let Some(text) = text {
+                        let html = if has_html {
+                            wl_paste_bytes("text/html", MAX_IMAGE_BYTES)
+                                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                                .filter(|h| !h.trim().is_empty())
+                        } else {
+                            None
+                        };
+                        let classified = classify_text(&text);
+                        on_event(NewClip {
+                            hash: sha256_hex(text.as_bytes()),
+                            kind: classified.kind,
+                            text_content: Some(text),
+                            html_content: html,
+                            image_bytes: None,
+                            image_width: None,
+                            image_height: None,
+                            source_app: None,
+                            source_app_id: None,
+                            preview_meta: classified.preview_meta,
+                            copied_at: now_unix_ms(),
+                        });
                     }
                 }
             }

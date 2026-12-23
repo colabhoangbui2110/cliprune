@@ -7,7 +7,7 @@ use cliprune::classify::ClipKind;
 use cliprune::clipboard::{
     CaptureMime, IngestPayload, MAX_IMAGE_BYTES, SELF_COPY_SUPPRESS_MS, SECRET_HINT_MIME,
     SelfCopyGuard, build_new_clip_from_ingest, read_png_dimensions, read_temp_image_bounded,
-    select_capture_mime,
+    select_capture_mime, text_mime_candidates,
 };
 
 struct TempDir(PathBuf);
@@ -83,6 +83,44 @@ fn secret_hint_and_mime_priority() {
     );
 
     assert_eq!(select_capture_mime(&[], None), CaptureMime::IgnoreEmpty);
+}
+
+#[test]
+fn text_mime_candidates_prefers_exact_lowercase_and_keeps_fallbacks() {
+    let warp = vec![
+        "SAVE_TARGETS".to_string(),
+        "TARGETS".to_string(),
+        "text/plain;charset=UTF-8".to_string(),
+        "text/plain;charset=utf-8".to_string(),
+        "UTF8_STRING".to_string(),
+    ];
+    assert_eq!(
+        text_mime_candidates(&warp),
+        vec![
+            "text/plain;charset=utf-8",
+            "UTF8_STRING",
+            "text/plain;charset=UTF-8",
+        ]
+    );
+
+    let upper_only = vec!["text/plain;charset=UTF-8".to_string()];
+    assert_eq!(
+        select_capture_mime(&upper_only, None),
+        CaptureMime::Text { has_html: false }
+    );
+    assert_eq!(
+        text_mime_candidates(&upper_only),
+        vec!["text/plain;charset=UTF-8"]
+    );
+
+    let parameterized = vec![
+        "text/plain;charset=ISO-8859-1".to_string(),
+        "text/plain".to_string(),
+    ];
+    assert_eq!(
+        text_mime_candidates(&parameterized),
+        vec!["text/plain", "text/plain;charset=ISO-8859-1"]
+    );
 }
 
 #[test]
