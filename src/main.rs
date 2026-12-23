@@ -475,7 +475,7 @@ fn run_daemon(show_on_start: bool) -> i32 {
             UiEffect::Quit => {
                 fx_handle.quit();
             }
-            UiEffect::CopyText(_) | UiEffect::FocusSearch => {}
+            UiEffect::CopyText(_) | UiEffect::FocusSearch | UiEffect::FocusRoot => {}
         }
     });
 

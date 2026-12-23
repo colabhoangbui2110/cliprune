@@ -715,3 +715,247 @@ fn arrow_navigation_scrolls_selected_card_into_view() {
         rt.scroll_offset_f64("spotlight-list")
     );
 }
+
+#[test]
+fn ctrl_f_toggle_down_exit_delete_guard_and_type_to_search_work_in_runtime() {
+    use cliprune::state::UiEffect;
+    use rune::Mods;
+    use std::sync::{Arc, Mutex};
+
+    let (_tmp, mut model) = make_model("ctrl-f-ux");
+    let captured: Arc<Mutex<Vec<UiEffect>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_cb = Arc::clone(&captured);
+    model.effect_sink = Some(Arc::new(move |fx| {
+        cap_cb.lock().unwrap().push(fx);
+    }));
+
+    let env = Env { system_dark: true, scale: 1.0 };
+    let mut rt = Runtime::new(model, view, (1280.0, 420.0), env);
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("cliprune-root", true));
+    rt.frame(1.0 / 60.0);
+
+    let ctrl = Mods { cmd: true, ctrl: true, ..Mods::default() };
+
+    // Ctrl+F focuses search-input.
+    rt.key(KeyEvent { key: Key::Command('f'), mods: ctrl });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.app.search_focused);
+
+    // Typing filters clips; Delete inside search-input must NOT delete clips.
+    rt.key(KeyEvent::from(Key::Text("toggle".into())));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.search_edit.text, "toggle");
+    assert_eq!(rt.state.app.clips.len(), 1);
+    rt.key(KeyEvent::from(Key::Delete));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.app.store.counts().unwrap().0, 2);
+
+    // 2nd Ctrl+F unfocuses to root while preserving query.
+    rt.key(KeyEvent { key: Key::Command('f'), mods: ctrl });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.app.search_focused);
+    assert_eq!(rt.state.app.search, "toggle");
+    assert_eq!(rt.state.app.clips.len(), 1);
+
+    // Down in BottomStrip exits search-input keeping query.
+    rt.key(KeyEvent { key: Key::Command('f'), mods: ctrl });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.app.search_focused);
+    assert_eq!(rt.state.search_edit.range(), (0, "toggle".len()));
+    rt.key(KeyEvent::from(Key::Down));
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.app.search_focused);
+    assert_eq!(rt.state.app.search, "toggle");
+
+    // Clear search and test Type-to-search vs Space vs '/'.
+    rt.update(|s, tx| {
+        s.app.set_search(String::new());
+        s.sync_search_edit();
+        s.app.search_focused = false;
+        tx.focus("cliprune-root", true);
+    });
+    rt.frame(1.0 / 60.0);
+
+    // Space still opens Quick Look.
+    rt.key(KeyEvent::from(Key::Text(" ".into())));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.app.quick_look);
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.app.quick_look);
+
+    // '/' focuses Search without inserting '/'.
+    rt.key(KeyEvent::from(Key::Text("/".into())));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.app.search_focused);
+    assert_eq!(rt.state.search_edit.text, "");
+
+    // Unfocus then Type-to-search inserts 'p' and filters to pasteapp link.
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.app.search_focused);
+    rt.key(KeyEvent::from(Key::Text("p".into())));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.app.search_focused);
+    assert_eq!(rt.state.search_edit.text, "p");
+    assert_eq!(rt.state.app.clips.len(), 1);
+    assert_eq!(rt.state.app.clips[0].kind, ClipKind::Link);
+
+    // In Spotlight, Down moves selection while staying in search-input.
+    rt.update(|s, tx| {
+        s.app.set_layout(LayoutKind::Spotlight);
+        s.app.set_search(String::new());
+        s.sync_search_edit();
+        s.app.selected_index = 0;
+        tx.focus("search-input", true);
+    });
+    rt.set_viewport((1060.0, 640.0), 1.0);
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent::from(Key::Down));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.app.selected_index, 1);
+    assert!(rt.state.app.search_focused);
+
+    // Enter inside search-input copies selected clip and hides.
+    captured.lock().unwrap().clear();
+    rt.key(KeyEvent::from(Key::Enter));
+    rt.frame(1.0 / 60.0);
+    assert!(captured.lock().unwrap().iter().any(|fx| matches!(
+        fx,
+        UiEffect::CopyAndHide { clip, .. } if clip.kind == ClipKind::Link
+    )));
+}
+
+#[test]
+fn fast_nav_tab_jump_toggles_and_modal_enter_submit_work_in_runtime() {
+    use cliprune::shortcut::parse_to_gsettings_binding;
+    use cliprune::state::UiEffect;
+    use rune::Mods;
+    use std::sync::{Arc, Mutex};
+
+    let (_tmp, mut model) = make_model("fast-nav-modals");
+    for i in 0..10 {
+        let body = format!("clip number {i}");
+        model
+            .app
+            .on_ingest(
+                NewClip {
+                    hash: sha256_hex(body.as_bytes()),
+                    kind: ClipKind::Text,
+                    text_content: Some(body),
+                    html_content: None,
+                    image_bytes: None,
+                    image_width: None,
+                    image_height: None,
+                    source_app: Some("Warp".into()),
+                    source_app_id: None,
+                    preview_meta: "1 dòng".into(),
+                    copied_at: 100 + i,
+                },
+                100 + i,
+            )
+            .unwrap();
+    }
+    model.shortcut_apply = Some(Arc::new(parse_to_gsettings_binding));
+    let captured: Arc<Mutex<Vec<UiEffect>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_cb = Arc::clone(&captured);
+    model.effect_sink = Some(Arc::new(move |fx| {
+        cap_cb.lock().unwrap().push(fx);
+    }));
+
+    let env = Env { system_dark: true, scale: 1.0 };
+    let mut rt = Runtime::new(model, view, (1280.0, 620.0), env);
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("cliprune-root", true));
+    rt.frame(1.0 / 60.0);
+
+    let ctrl = Mods { cmd: true, ctrl: true, ..Mods::default() };
+    let ctrl_shift = Mods {
+        cmd: true,
+        ctrl: true,
+        shift: true,
+        ..Mods::default()
+    };
+
+    // End / Home / PageDown / PageUp.
+    rt.key(KeyEvent::from(Key::End));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.app.selected_index, 11);
+    rt.key(KeyEvent::from(Key::PageUp));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.app.selected_index, 6);
+    rt.key(KeyEvent::from(Key::PageDown));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.app.selected_index, 11);
+    rt.key(KeyEvent::from(Key::Home));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.app.selected_index, 0);
+
+    // Ctrl+H toggles secret, Ctrl+Shift+L toggles secret-only filter, Ctrl+Shift+P pauses.
+    rt.key(KeyEvent { key: Key::Command('h'), mods: ctrl });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.app.clips[0].is_secret());
+
+    rt.key(KeyEvent { key: Key::Command('l'), mods: ctrl_shift });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.app.clips.len(), 1);
+    rt.key(KeyEvent { key: Key::Command('l'), mods: ctrl_shift });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.app.clips.len(), 12);
+
+    rt.key(KeyEvent { key: Key::Command('p'), mods: ctrl_shift });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.app.settings.paused);
+    rt.key(KeyEvent { key: Key::Command('p'), mods: ctrl_shift });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.app.settings.paused);
+
+    // Ctrl+1..9 tab jumps.
+    let first_pb = rt.state.app.pinboards[0].id;
+    rt.key(KeyEvent { key: Key::Command('2'), mods: ctrl });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.app.tab, QueryTab::Pinboard(first_pb));
+    rt.key(KeyEvent { key: Key::Command('9'), mods: ctrl });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.app.tab, QueryTab::Stack);
+    rt.key(KeyEvent { key: Key::Command('1'), mods: ctrl });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.app.tab, QueryTab::History);
+
+    // Enter inside new-pinboard-input creates pinboard; Esc closes modal & emits FocusRoot.
+    rt.key(KeyEvent { key: Key::Command('p'), mods: ctrl });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.app.pin_picker_open);
+    rt.update(|s, tx| {
+        s.pinboard_edit.replace_text("CLI");
+        tx.focus("new-pinboard-input", true);
+    });
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent::from(Key::Enter));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.app.pinboards.iter().any(|p| p.name == "CLI"));
+    captured.lock().unwrap().clear();
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.app.pin_picker_open);
+    assert!(captured.lock().unwrap().contains(&UiEffect::FocusRoot));
+
+    // Enter inside shortcut-binding-input applies shortcut; Esc closes modal & emits FocusRoot.
+    rt.key(KeyEvent { key: Key::Command(','), mods: ctrl });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.app.settings_open);
+    rt.update(|s, tx| {
+        s.shortcut_edit.replace_text("Ctrl+Alt+X");
+        tx.focus("shortcut-binding-input", true);
+    });
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent::from(Key::Enter));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.shortcut_binding, "<Control><Alt>x");
+    captured.lock().unwrap().clear();
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.app.settings_open);
+    assert!(captured.lock().unwrap().contains(&UiEffect::FocusRoot));
+}

@@ -599,3 +599,136 @@ fn toggle_clip_secret_updates_filter_clears_reveal_and_sets_toast() {
         Some("Đã bỏ đánh dấu Secret")
     );
 }
+
+#[test]
+fn ctrl_f_toggles_search_focus_preserving_query_and_esc_unfocuses_empty_search() {
+    let (_tmp, mut st) = make_state("ctrl-f-toggle");
+    st.on_ingest(new_text("alpha", 1), 1).unwrap();
+    st.on_ingest(new_text("beta", 2), 2).unwrap();
+    st.on_show(10, None);
+
+    // 1st Ctrl+F focuses search.
+    let fx1 = st.handle_key(ActionKey::ToggleSearchFocus, 11);
+    assert!(st.search_focused);
+    assert_eq!(fx1, vec![UiEffect::FocusSearch]);
+
+    // Typing filters clips; 2nd Ctrl+F unfocuses to root while preserving query.
+    st.set_search("alpha".into());
+    assert_eq!(st.clips.len(), 1);
+    let fx2 = st.handle_key(ActionKey::ToggleSearchFocus, 12);
+    assert!(!st.search_focused);
+    assert_eq!(st.search, "alpha");
+    assert_eq!(st.clips.len(), 1);
+    assert_eq!(fx2, vec![UiEffect::FocusRoot]);
+
+    // Focused non-empty search: Esc clears search AND restores focus to root.
+    st.search_focused = true;
+    let fx3 = st.handle_key(ActionKey::Escape, 13);
+    assert!(!st.search_focused);
+    assert!(st.search.is_empty());
+    assert_eq!(fx3, vec![UiEffect::FocusRoot]);
+
+    // Focused empty search: 1st Esc only unfocuses, 2nd Esc hides ClipRune.
+    st.search_focused = true;
+    let fx4 = st.handle_key(ActionKey::Escape, 14);
+    assert!(!st.search_focused);
+    assert!(st.visible);
+    assert_eq!(fx4, vec![UiEffect::FocusRoot]);
+
+    let fx5 = st.handle_key(ActionKey::Escape, 15);
+    assert!(!st.visible);
+    assert!(fx5.iter().any(|e| matches!(e, UiEffect::HidePanel)));
+}
+
+#[test]
+fn delete_and_fast_nav_are_guarded_while_search_focused() {
+    let (_tmp, mut st) = make_state("search-guard-nav");
+    for i in 0..10 {
+        st.on_ingest(new_text(&format!("item-{i}"), i + 1), i + 1)
+            .unwrap();
+    }
+    st.selected_index = 2;
+    st.search_focused = true;
+
+    st.handle_key(ActionKey::Delete, 50);
+    st.handle_key(ActionKey::Home, 51);
+    st.handle_key(ActionKey::End, 52);
+    st.handle_key(ActionKey::PageUp, 53);
+    st.handle_key(ActionKey::PageDown, 54);
+    assert_eq!(st.clips.len(), 10);
+    assert_eq!(st.selected_index, 2);
+
+    // Once unfocused, fast navigation and delete work.
+    st.search_focused = false;
+    st.handle_key(ActionKey::End, 60);
+    assert_eq!(st.selected_index, 9);
+    st.handle_key(ActionKey::PageUp, 61);
+    assert_eq!(st.selected_index, 4);
+    st.handle_key(ActionKey::PageDown, 62);
+    assert_eq!(st.selected_index, 9);
+    st.handle_key(ActionKey::Home, 63);
+    assert_eq!(st.selected_index, 0);
+    st.handle_key(ActionKey::Delete, 64);
+    assert_eq!(st.clips.len(), 9);
+}
+
+#[test]
+fn shortcut_toggles_secret_secret_filter_pause_and_jump_tab() {
+    let (_tmp, mut st) = make_state("shortcut-toggles");
+    st.on_ingest(new_text("regular-note", 10), 10).unwrap();
+    let first_pb = st.pinboards[0].id;
+
+    // Ctrl+H toggles secret flag on selected clip.
+    assert!(!st.clips[0].is_secret());
+    st.handle_key(ActionKey::ToggleSecret, 20);
+    assert!(st.clips[0].is_secret());
+    assert_eq!(
+        st.toast.as_ref().map(|(m, _)| m.as_str()),
+        Some("Đã đánh dấu Secret")
+    );
+
+    // Ctrl+Shift+L toggles OnlySecret filter.
+    st.on_ingest(new_text("public-note", 21), 21).unwrap();
+    assert_eq!(st.clips.len(), 2);
+    st.handle_key(ActionKey::ToggleSecretFilter, 22);
+    assert_eq!(st.clips.len(), 1);
+    assert_eq!(st.toast.as_ref().map(|(m, _)| m.as_str()), Some("Đang lọc: Chỉ Secret"));
+    st.handle_key(ActionKey::ToggleSecretFilter, 23);
+    assert_eq!(st.clips.len(), 2);
+    assert_eq!(st.toast.as_ref().map(|(m, _)| m.as_str()), Some("Đã tắt lọc Secret"));
+
+    // Ctrl+Shift+P toggles pause and emits NotifyPaused.
+    let fx_pause = st.handle_key(ActionKey::TogglePause, 24);
+    assert!(st.settings.paused);
+    assert_eq!(fx_pause, vec![UiEffect::NotifyPaused(true)]);
+    assert_eq!(
+        st.toast.as_ref().map(|(m, _)| m.as_str()),
+        Some("Đã tạm dừng lưu clipboard")
+    );
+    let fx_resume = st.handle_key(ActionKey::TogglePause, 25);
+    assert!(!st.settings.paused);
+    assert_eq!(fx_resume, vec![UiEffect::NotifyPaused(false)]);
+
+    // Ctrl+1..9 jump tabs and unfocus search if needed.
+    st.search_focused = true;
+    let fx_pb = st.handle_key(ActionKey::JumpTab(2), 26);
+    assert_eq!(st.tab, QueryTab::Pinboard(first_pb));
+    assert!(!st.search_focused);
+    assert_eq!(fx_pb, vec![UiEffect::FocusRoot]);
+
+    st.handle_key(ActionKey::JumpTab(9), 27);
+    assert_eq!(st.tab, QueryTab::Stack);
+    st.handle_key(ActionKey::JumpTab(8), 28); // out-of-range slot is a no-op
+    assert_eq!(st.tab, QueryTab::Stack);
+    st.handle_key(ActionKey::JumpTab(1), 29);
+    assert_eq!(st.tab, QueryTab::History);
+
+    // UnfocusSearch emits FocusRoot only when focused.
+    assert!(st.handle_key(ActionKey::UnfocusSearch, 30).is_empty());
+    st.search_focused = true;
+    assert_eq!(
+        st.handle_key(ActionKey::UnfocusSearch, 31),
+        vec![UiEffect::FocusRoot]
+    );
+    assert!(!st.search_focused);
+}

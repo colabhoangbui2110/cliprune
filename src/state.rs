@@ -79,6 +79,7 @@ pub enum UiEffect {
     },
     CopyText(String),
     FocusSearch,
+    FocusRoot,
     HidePanel,
     SyncPlacement {
         layout: LayoutKind,
@@ -104,10 +105,20 @@ pub enum ActionKey {
     CtrlSpace,
     Tab,
     ShiftTab,
+    JumpTab(usize),
+    Home,
+    End,
+    PageUp,
+    PageDown,
     FocusSearch,
+    ToggleSearchFocus,
+    UnfocusSearch,
     CtrlP,
     CtrlS,
     CtrlShiftS,
+    ToggleSecret,
+    ToggleSecretFilter,
+    TogglePause,
     ToggleMultiSelect,
     ToggleFilterPanel,
     OpenSettings,
@@ -325,23 +336,28 @@ impl AppState {
 
     pub fn toggle_filter_panel(&mut self) -> Vec<UiEffect> {
         self.filter_panel_open = !self.filter_panel_open;
+        self.search_focused = false;
         if self.filter_panel_open {
             self.settings_open = false;
             self.pin_picker_open = false;
             self.confirm_clear_history = false;
+            vec![self.placement_effect()]
+        } else {
+            vec![UiEffect::FocusRoot, self.placement_effect()]
         }
-        vec![self.placement_effect()]
     }
 
     pub fn close_filter_panel(&mut self) -> Vec<UiEffect> {
         self.filter_panel_open = false;
-        vec![self.placement_effect()]
+        self.search_focused = false;
+        vec![UiEffect::FocusRoot, self.placement_effect()]
     }
 
     pub fn close_settings(&mut self) -> Vec<UiEffect> {
         self.settings_open = false;
         self.confirm_clear_history = false;
-        vec![self.placement_effect()]
+        self.search_focused = false;
+        vec![UiEffect::FocusRoot, self.placement_effect()]
     }
 
     pub fn open_pin_picker(&mut self) -> Vec<UiEffect> {
@@ -349,6 +365,7 @@ impl AppState {
         self.settings_open = false;
         self.filter_panel_open = false;
         self.confirm_clear_history = false;
+        self.search_focused = false;
         vec![self.placement_effect()]
     }
 
@@ -553,7 +570,7 @@ impl AppState {
         }
     }
 
-    fn uses_vertical_nav(&self) -> bool {
+    pub fn uses_vertical_nav(&self) -> bool {
         self.settings.layout == LayoutKind::Spotlight
             || (self.settings.layout == LayoutKind::FloatingDock
                 && self.settings.dock_edge.is_vertical())
@@ -600,6 +617,7 @@ impl AppState {
         self.filter_panel_open = false;
         self.confirm_clear_history = false;
         self.quick_look = false;
+        self.search_focused = false;
         self.selected_clip_ids.clear();
         self.revealed_clip_ids.clear();
         vec![self.placement_effect(), UiEffect::HidePanel]
@@ -691,24 +709,96 @@ impl AppState {
                 vec![self.placement_effect()]
             }
             ActionKey::Tab => {
+                let was_focused = self.search_focused;
                 self.cycle_tab(true);
-                Vec::new()
+                if was_focused {
+                    vec![UiEffect::FocusRoot]
+                } else {
+                    Vec::new()
+                }
             }
             ActionKey::ShiftTab => {
+                let was_focused = self.search_focused;
                 self.cycle_tab(false);
+                if was_focused {
+                    vec![UiEffect::FocusRoot]
+                } else {
+                    Vec::new()
+                }
+            }
+            ActionKey::JumpTab(slot) => {
+                let target = match slot {
+                    1 => Some(QueryTab::History),
+                    2..=8 => self
+                        .pinboards
+                        .get(slot - 2)
+                        .map(|pb| QueryTab::Pinboard(pb.id)),
+                    9 => Some(QueryTab::Stack),
+                    _ => None,
+                };
+                if let Some(tab) = target {
+                    let was_focused = self.search_focused;
+                    self.set_tab(tab);
+                    if was_focused {
+                        return vec![UiEffect::FocusRoot];
+                    }
+                }
+                Vec::new()
+            }
+            ActionKey::Home => {
+                if !self.search_focused {
+                    self.selected_index = 0;
+                }
+                Vec::new()
+            }
+            ActionKey::End => {
+                if !self.search_focused && !self.clips.is_empty() {
+                    self.selected_index = self.clips.len() - 1;
+                }
+                Vec::new()
+            }
+            ActionKey::PageUp => {
+                if !self.search_focused {
+                    self.move_selection(-5);
+                }
+                Vec::new()
+            }
+            ActionKey::PageDown => {
+                if !self.search_focused {
+                    self.move_selection(5);
+                }
                 Vec::new()
             }
             ActionKey::FocusSearch => {
                 self.search_focused = true;
                 vec![UiEffect::FocusSearch]
             }
+            ActionKey::ToggleSearchFocus => {
+                if self.search_focused {
+                    self.search_focused = false;
+                    vec![UiEffect::FocusRoot]
+                } else {
+                    self.search_focused = true;
+                    vec![UiEffect::FocusSearch]
+                }
+            }
+            ActionKey::UnfocusSearch => {
+                if self.search_focused {
+                    self.search_focused = false;
+                    vec![UiEffect::FocusRoot]
+                } else {
+                    Vec::new()
+                }
+            }
             ActionKey::CtrlP => {
                 if self.selected_clip().is_some() || self.pin_picker_open {
                     self.pin_picker_open = !self.pin_picker_open;
+                    self.search_focused = false;
                     if self.pin_picker_open {
                         self.filter_panel_open = false;
+                        return vec![self.placement_effect()];
                     }
-                    return vec![self.placement_effect()];
+                    return vec![UiEffect::FocusRoot, self.placement_effect()];
                 }
                 Vec::new()
             }
@@ -720,6 +810,32 @@ impl AppState {
                 self.toggle_stack_recording(now_ms);
                 Vec::new()
             }
+            ActionKey::ToggleSecret => {
+                if let Some(clip_id) = self.selected_clip().map(|c| c.id) {
+                    self.toggle_clip_secret(clip_id, now_ms);
+                }
+                Vec::new()
+            }
+            ActionKey::ToggleSecretFilter => {
+                self.toggle_secret_only();
+                let msg = if self.secret_filter == SecretFilter::OnlySecret {
+                    "Đang lọc: Chỉ Secret"
+                } else {
+                    "Đã tắt lọc Secret"
+                };
+                self.set_toast(msg, now_ms);
+                Vec::new()
+            }
+            ActionKey::TogglePause => {
+                let fx = self.toggle_paused();
+                let msg = if self.settings.paused {
+                    "Đã tạm dừng lưu clipboard"
+                } else {
+                    "Đã tiếp tục lưu clipboard"
+                };
+                self.set_toast(msg, now_ms);
+                fx
+            }
             ActionKey::ToggleMultiSelect => {
                 self.toggle_multi_select_at(self.selected_index, now_ms);
                 Vec::new()
@@ -728,14 +844,19 @@ impl AppState {
             ActionKey::OpenSettings => {
                 self.settings_open = !self.settings_open;
                 self.confirm_clear_history = false;
+                self.search_focused = false;
                 if self.settings_open {
                     self.pin_picker_open = false;
                     self.filter_panel_open = false;
+                    vec![self.placement_effect()]
+                } else {
+                    vec![UiEffect::FocusRoot, self.placement_effect()]
                 }
-                vec![self.placement_effect()]
             }
             ActionKey::Delete => {
-                self.delete_selected(now_ms);
+                if !self.search_focused {
+                    self.delete_selected(now_ms);
+                }
                 Vec::new()
             }
             ActionKey::ShiftLeft => {
@@ -765,29 +886,42 @@ impl AppState {
             ActionKey::Escape => {
                 if self.pin_picker_open {
                     self.pin_picker_open = false;
-                    return vec![self.placement_effect()];
+                    self.search_focused = false;
+                    return vec![UiEffect::FocusRoot, self.placement_effect()];
                 }
                 if self.settings_open {
                     self.settings_open = false;
                     self.confirm_clear_history = false;
-                    return vec![self.placement_effect()];
+                    self.search_focused = false;
+                    return vec![UiEffect::FocusRoot, self.placement_effect()];
                 }
                 if self.filter_panel_open {
                     self.filter_panel_open = false;
-                    return vec![self.placement_effect()];
+                    self.search_focused = false;
+                    return vec![UiEffect::FocusRoot, self.placement_effect()];
                 }
                 if self.quick_look {
                     self.quick_look = false;
-                    return vec![self.placement_effect()];
+                    self.search_focused = false;
+                    return vec![UiEffect::FocusRoot, self.placement_effect()];
                 }
                 if !self.selected_clip_ids.is_empty() {
                     self.clear_multi_select();
                     return Vec::new();
                 }
                 if !self.search.is_empty() {
+                    let was_focused = self.search_focused;
                     self.search_focused = false;
                     self.set_search(String::new());
-                    return Vec::new();
+                    return if was_focused {
+                        vec![UiEffect::FocusRoot]
+                    } else {
+                        Vec::new()
+                    };
+                }
+                if self.search_focused {
+                    self.search_focused = false;
+                    return vec![UiEffect::FocusRoot];
                 }
                 self.on_hide()
             }

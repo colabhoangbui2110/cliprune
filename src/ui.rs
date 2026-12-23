@@ -263,6 +263,36 @@ impl UiModel {
         }
     }
 
+    pub fn submit_pinboard_form(&mut self, now: i64) {
+        let name = self.pinboard_edit.text.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let color = self.new_pinboard_color.clone();
+        if let Some(edit_id) = self.editing_pinboard_id {
+            match self.app.rename_pinboard(edit_id, &name, &color) {
+                Ok(()) => {
+                    self.editing_pinboard_id = None;
+                    self.pinboard_edit.replace_text("");
+                    self.app.set_toast(format!("Đã cập nhật '{name}'"), now);
+                }
+                Err(err) => {
+                    self.app.set_toast(format!("Không thể đổi tên: {err}"), now);
+                }
+            }
+        } else {
+            match self.app.create_pinboard(&name, &color) {
+                Ok(_) => {
+                    self.pinboard_edit.replace_text("");
+                    self.app.set_toast(format!("Đã tạo '{name}'"), now);
+                }
+                Err(err) => {
+                    self.app.set_toast(format!("Không thể tạo: {err}"), now);
+                }
+            }
+        }
+    }
+
     pub fn sync_search_edit(&mut self) {
         if self.search_edit.text != self.app.search {
             self.search_edit.replace_text(&self.app.search);
@@ -293,7 +323,11 @@ impl UiModel {
             } else if let UiEffect::CopyText(ref value) = effect {
                 tx.copy(value.clone());
             } else if matches!(effect, UiEffect::FocusSearch) {
+                self.search_edit
+                    .set_selection(0, self.search_edit.text.len());
                 tx.focus("search-input", true);
+            } else if matches!(effect, UiEffect::FocusRoot) {
+                tx.focus("cliprune-root", true);
             } else if let UiEffect::SyncPlacement {
                 layout,
                 dock_edge,
@@ -766,10 +800,16 @@ fn search_bar(s: &UiModel, p: Palette, width: Option<f32>, compact: bool) -> El 
                 .color(p.text)
                 .grow(1.0)
                 .on_edit(|m: &mut UiModel| &mut m.search_edit)
+                .on_focus_change(|m: &mut UiModel, focused, _| {
+                    m.app.search_focused = focused;
+                })
                 .on_input_change(|m: &mut UiModel, _| {
                     let q = m.search_edit.text.clone();
                     m.app.set_search(q);
                     m.app.search_focused = true;
+                })
+                .on_submit(|m: &mut UiModel, tx: &mut Tx| {
+                    dispatch_action_key(m, ActionKey::Enter, tx);
                 }),
         );
     if !s.app.search.is_empty() {
@@ -779,9 +819,11 @@ fn search_bar(s: &UiModel, p: Palette, width: Option<f32>, compact: bool) -> El 
                 .label("Clear search")
                 .px(4.0)
                 .child(text("×").font(TextStyle::new(13.0, 600.0)).color(p.muted))
-                .on_press(|m: &mut UiModel| {
+                .on_press(|m: &mut UiModel, tx: &mut Tx| {
                     m.app.set_search(String::new());
                     m.sync_search_edit();
+                    m.app.search_focused = false;
+                    tx.focus("cliprune-root", true);
                 }),
         );
     }
@@ -1603,7 +1645,7 @@ fn layout_bottom_strip(s: &UiModel, p: Palette, now: i64) -> El {
                 .justify_between()
                 .center_y()
                 .child(
-                    text("←/→ Chọn · Enter Copy · Shift+Enter Plain · Space Quick Look · Ctrl+L Lọc · Ctrl+P Pin · Ctrl+S Stack · Tab Đổi tab")
+                    text("←/→ Chọn · Enter Copy · Ctrl+F Tìm · Space Quick Look · Ctrl+L Lọc · Ctrl+H Secret · Ctrl+1..9 Tab · Ctrl+Shift+P Tạm dừng")
                         .font(TextStyle::new(11.0, 400.0))
                         .color(p.muted),
                 )
@@ -2086,7 +2128,7 @@ fn layout_spotlight(s: &UiModel, p: Palette, now: i64) -> El {
                 .center_y()
                 .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
                 .child(
-                    text("↑/↓ Chọn · Enter Copy · Shift+Enter Plain · Alt+1..9 Nhanh · Ctrl+P Pin · Ctrl+S Stack · Tab Đổi tab")
+                    text("↑/↓ Chọn · Enter Copy · Ctrl+F Tìm · Alt+1..9 Nhanh · Ctrl+H Secret · Ctrl+1..9 Tab · Ctrl+Shift+L Lọc Secret")
                         .font(TextStyle::new(11.0, 400.0))
                         .color(p.muted),
                 )
@@ -2433,7 +2475,7 @@ fn layout_floating_dock(s: &UiModel, p: Palette, now: i64) -> El {
                 .justify_between()
                 .center_y()
                 .child(
-                    text("Space: Quick Look · Enter: Copy · Shift+Enter: Plain · Ctrl+P: Pin · Ctrl+S: Stack")
+                    text("Space: Quick Look · Enter: Copy · Ctrl+F: Tìm · Ctrl+H: Secret · Ctrl+1..9: Tab")
                         .font(TextStyle::new(11.0, 400.0))
                         .color(p.muted),
                 )
@@ -2702,7 +2744,11 @@ fn settings_modal(s: &UiModel, p: Palette) -> El {
                                 .radius(radius::SM)
                                 .fill(p.card_alt)
                                 .border(1.0, p.border)
-                                .on_edit(|m: &mut UiModel| &mut m.shortcut_edit),
+                                .on_edit(|m: &mut UiModel| &mut m.shortcut_edit)
+                                .on_submit(|m: &mut UiModel, _| {
+                                    let raw = m.shortcut_edit.text.clone();
+                                    m.apply_shortcut_input(&raw, now_ms());
+                                }),
                         )
                         .child(
                             action_btn("shortcut-apply-btn", "Áp dụng", p, false).on_press(
@@ -3005,39 +3051,12 @@ fn pin_picker_modal(s: &UiModel, p: Palette) -> El {
     } else {
         "Tạo Pinboard mới"
     };
-    let submit_btn = if let Some(edit_id) = editing_id {
-        action_btn("pin-rename-save", "Lưu", p, false).on_press(move |m: &mut UiModel| {
-            let name = m.pinboard_edit.text.trim().to_string();
-            let color = m.new_pinboard_color.clone();
-            if !name.is_empty() {
-                match m.app.rename_pinboard(edit_id, &name, &color) {
-                    Ok(()) => {
-                        m.editing_pinboard_id = None;
-                        m.pinboard_edit.replace_text("");
-                        m.app.set_toast(format!("Đã cập nhật '{name}'"), now_ms());
-                    }
-                    Err(err) => {
-                        m.app.set_toast(format!("Không thể đổi tên: {err}"), now_ms());
-                    }
-                }
-            }
-        })
+    let submit_btn = if editing_id.is_some() {
+        action_btn("pin-rename-save", "Lưu", p, false)
+            .on_press(|m: &mut UiModel| m.submit_pinboard_form(now_ms()))
     } else {
-        action_btn("create-pinboard-btn", "Tạo", p, false).on_press(|m: &mut UiModel| {
-            let name = m.pinboard_edit.text.trim().to_string();
-            let color = m.new_pinboard_color.clone();
-            if !name.is_empty() {
-                match m.app.create_pinboard(&name, &color) {
-                    Ok(_) => {
-                        m.pinboard_edit.replace_text("");
-                        m.app.set_toast(format!("Đã tạo '{name}'"), now_ms());
-                    }
-                    Err(err) => {
-                        m.app.set_toast(format!("Không thể tạo: {err}"), now_ms());
-                    }
-                }
-            }
-        })
+        action_btn("create-pinboard-btn", "Tạo", p, false)
+            .on_press(|m: &mut UiModel| m.submit_pinboard_form(now_ms()))
     };
 
     let picker_body = col()
@@ -3086,7 +3105,10 @@ fn pin_picker_modal(s: &UiModel, p: Palette) -> El {
                                 .radius(radius::SM)
                                 .fill(p.card_alt)
                                 .border(1.0, p.border)
-                                .on_edit(|m: &mut UiModel| &mut m.pinboard_edit),
+                                .on_edit(|m: &mut UiModel| &mut m.pinboard_edit)
+                                .on_submit(|m: &mut UiModel, _| {
+                                    m.submit_pinboard_form(now_ms());
+                                }),
                         )
                         .child(submit_btn),
                 )
@@ -3475,6 +3497,7 @@ pub fn view(s: &UiModel, cx: &mut Cx<UiModel>) -> El {
         .h_full()
         .focusable(true)
         .fill(root_bg)
+        .on_key_preview(handle_key_preview)
         .on_key(handle_key_event)
         .child(base);
 
@@ -3520,35 +3543,22 @@ pub fn view(s: &UiModel, cx: &mut Cx<UiModel>) -> El {
     root
 }
 
-pub fn handle_key_event(s: &mut UiModel, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    let now = now_ms();
-    let action = match &ev.key {
-        Key::Left if ev.mods.shift => Some(ActionKey::ShiftLeft),
-        Key::Right if ev.mods.shift => Some(ActionKey::ShiftRight),
-        Key::Up if ev.mods.shift => Some(ActionKey::ShiftUp),
-        Key::Down if ev.mods.shift => Some(ActionKey::ShiftDown),
-        Key::Left => Some(ActionKey::Left),
-        Key::Right => Some(ActionKey::Right),
-        Key::Up => Some(ActionKey::Up),
-        Key::Down => Some(ActionKey::Down),
-        Key::Enter if ev.mods.shift => Some(ActionKey::ShiftEnter),
-        Key::Enter => Some(ActionKey::Enter),
-        Key::Escape => Some(ActionKey::Escape),
-        Key::Tab if ev.mods.shift => Some(ActionKey::ShiftTab),
-        Key::Tab => Some(ActionKey::Tab),
-        Key::Delete => Some(ActionKey::Delete),
+fn match_global_chord(ev: &KeyEvent) -> Option<ActionKey> {
+    match &ev.key {
         Key::Command(' ') => Some(ActionKey::CtrlSpace),
-        Key::Command('l') => Some(ActionKey::ToggleFilterPanel),
-        Key::Command('p') => Some(ActionKey::CtrlP),
-        Key::Command('m') => Some(ActionKey::ToggleMultiSelect),
-        Key::Command('s') if ev.mods.shift => Some(ActionKey::CtrlShiftS),
-        Key::Command('s') => Some(ActionKey::CtrlS),
-        Key::Command('k') | Key::Command(',') => Some(ActionKey::OpenSettings),
-        Key::Command('f') => Some(ActionKey::FocusSearch),
         Key::Text(t) if t == " " && ev.mods.cmd => Some(ActionKey::CtrlSpace),
-        Key::Text(t) if t == " " && !s.app.has_open_modal() => Some(ActionKey::Space),
-        Key::Text(t) if t == "/" && !s.app.search_focused && !s.app.has_open_modal() => {
-            Some(ActionKey::FocusSearch)
+        Key::Command('l') if ev.mods.shift && !ev.mods.alt => Some(ActionKey::ToggleSecretFilter),
+        Key::Command('l') if !ev.mods.alt => Some(ActionKey::ToggleFilterPanel),
+        Key::Command('p') if ev.mods.shift && !ev.mods.alt => Some(ActionKey::TogglePause),
+        Key::Command('p') if !ev.mods.alt => Some(ActionKey::CtrlP),
+        Key::Command('h') if !ev.mods.shift && !ev.mods.alt => Some(ActionKey::ToggleSecret),
+        Key::Command('m') if !ev.mods.shift && !ev.mods.alt => Some(ActionKey::ToggleMultiSelect),
+        Key::Command('s') if ev.mods.shift && !ev.mods.alt => Some(ActionKey::CtrlShiftS),
+        Key::Command('s') if !ev.mods.alt => Some(ActionKey::CtrlS),
+        Key::Command('k') | Key::Command(',') if !ev.mods.alt => Some(ActionKey::OpenSettings),
+        Key::Command('f') if !ev.mods.shift && !ev.mods.alt => Some(ActionKey::ToggleSearchFocus),
+        Key::Command(c) if ('1'..='9').contains(c) && !ev.mods.shift && !ev.mods.alt => {
+            Some(ActionKey::JumpTab((*c as u8 - b'0') as usize))
         }
         Key::Text(t)
             if ev.mods.alt
@@ -3557,18 +3567,19 @@ pub fn handle_key_event(s: &mut UiModel, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 && t.as_bytes()[0].is_ascii_digit()
                 && t != "0" =>
         {
-            let slot = (t.as_bytes()[0] - b'0') as usize;
-            Some(ActionKey::QuickSlot(slot))
+            Some(ActionKey::QuickSlot((t.as_bytes()[0] - b'0') as usize))
         }
         _ => None,
-    };
+    }
+}
 
-    let Some(key) = action else {
-        return false;
-    };
+fn dispatch_action_key(s: &mut UiModel, key: ActionKey, tx: &mut Tx) -> bool {
     let prev_selected = s.app.selected_index;
     let prev_tab = s.app.tab.clone();
-    let fx = s.app.handle_key(key, now);
+    let fx = s.app.handle_key(key, now_ms());
+    if !s.app.pin_picker_open {
+        s.editing_pinboard_id = None;
+    }
     s.sync_search_edit();
     s.emit_effects(fx, tx);
     if !s.app.has_open_modal()
@@ -3580,17 +3591,179 @@ pub fn handle_key_event(s: &mut UiModel, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     | ActionKey::Right
                     | ActionKey::Up
                     | ActionKey::Down
+                    | ActionKey::Home
+                    | ActionKey::End
+                    | ActionKey::PageUp
+                    | ActionKey::PageDown
                     | ActionKey::ShiftLeft
                     | ActionKey::ShiftRight
                     | ActionKey::ShiftUp
                     | ActionKey::ShiftDown
                     | ActionKey::Tab
                     | ActionKey::ShiftTab
+                    | ActionKey::JumpTab(_)
+                    | ActionKey::ToggleSecretFilter
             ))
     {
         s.scroll_selected_into_view(tx);
     }
     true
+}
+
+pub fn handle_key_preview(s: &mut UiModel, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    match tx.focused() {
+        Some("shortcut-binding-input") => match &ev.key {
+            Key::Escape if !s.shortcut_edit.is_composing() => {
+                dispatch_action_key(s, ActionKey::Escape, tx)
+            }
+            Key::Command(',') | Key::Command('k') if s.app.settings_open && !ev.mods.alt => {
+                dispatch_action_key(s, ActionKey::OpenSettings, tx)
+            }
+            _ => false,
+        },
+        Some("new-pinboard-input") => match &ev.key {
+            Key::Escape if !s.pinboard_edit.is_composing() => {
+                dispatch_action_key(s, ActionKey::Escape, tx)
+            }
+            Key::Command('p') if s.app.pin_picker_open && !ev.mods.shift && !ev.mods.alt => {
+                dispatch_action_key(s, ActionKey::CtrlP, tx)
+            }
+            _ => false,
+        },
+        Some("search-input") => {
+            s.app.search_focused = true;
+            if s.app.has_open_modal() {
+                return match &ev.key {
+                    Key::Escape if !s.search_edit.is_composing() => {
+                        dispatch_action_key(s, ActionKey::Escape, tx)
+                    }
+                    _ => match_global_chord(ev)
+                        .filter(|k| {
+                            (s.app.pin_picker_open && *k == ActionKey::CtrlP)
+                                || (s.app.settings_open && *k == ActionKey::OpenSettings)
+                                || (s.app.filter_panel_open && *k == ActionKey::ToggleFilterPanel)
+                        })
+                        .is_some_and(|k| dispatch_action_key(s, k, tx)),
+                };
+            }
+            match &ev.key {
+                Key::Escape if !s.search_edit.is_composing() => {
+                    return dispatch_action_key(s, ActionKey::Escape, tx);
+                }
+                Key::Enter if ev.mods.shift && !s.search_edit.is_composing() => {
+                    return dispatch_action_key(s, ActionKey::ShiftEnter, tx);
+                }
+                Key::Tab => {
+                    let key = if ev.mods.shift {
+                        ActionKey::ShiftTab
+                    } else {
+                        ActionKey::Tab
+                    };
+                    return dispatch_action_key(s, key, tx);
+                }
+                Key::Down if !ev.mods.shift && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd => {
+                    let key = if s.app.uses_vertical_nav() {
+                        ActionKey::Down
+                    } else {
+                        ActionKey::UnfocusSearch
+                    };
+                    return dispatch_action_key(s, key, tx);
+                }
+                Key::Up
+                    if !ev.mods.shift
+                        && !ev.mods.ctrl
+                        && !ev.mods.alt
+                        && !ev.mods.cmd
+                        && s.app.uses_vertical_nav() =>
+                {
+                    return dispatch_action_key(s, ActionKey::Up, tx);
+                }
+                _ => {}
+            }
+            if let Some(chord) = match_global_chord(ev) {
+                return dispatch_action_key(s, chord, tx);
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+pub fn handle_key_event(s: &mut UiModel, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if let Some(chord) = match_global_chord(ev) {
+        return dispatch_action_key(s, chord, tx);
+    }
+
+    let action = match &ev.key {
+        Key::Left if ev.mods.shift => Some(ActionKey::ShiftLeft),
+        Key::Right if ev.mods.shift => Some(ActionKey::ShiftRight),
+        Key::Up if ev.mods.shift => Some(ActionKey::ShiftUp),
+        Key::Down if ev.mods.shift => Some(ActionKey::ShiftDown),
+        Key::Left => Some(ActionKey::Left),
+        Key::Right => Some(ActionKey::Right),
+        Key::Up => Some(ActionKey::Up),
+        Key::Down
+            if s.app.search_focused
+                && !s.app.has_open_modal()
+                && !s.app.uses_vertical_nav()
+                && !ev.mods.shift
+                && !ev.mods.ctrl
+                && !ev.mods.alt
+                && !ev.mods.cmd =>
+        {
+            Some(ActionKey::UnfocusSearch)
+        }
+        Key::Down => Some(ActionKey::Down),
+        Key::Home if !s.app.search_focused && !s.app.has_open_modal() => Some(ActionKey::Home),
+        Key::End if !s.app.search_focused && !s.app.has_open_modal() => Some(ActionKey::End),
+        Key::PageUp if !s.app.search_focused && !s.app.has_open_modal() => Some(ActionKey::PageUp),
+        Key::PageDown if !s.app.search_focused && !s.app.has_open_modal() => {
+            Some(ActionKey::PageDown)
+        }
+        Key::Enter if ev.mods.shift => Some(ActionKey::ShiftEnter),
+        Key::Enter => Some(ActionKey::Enter),
+        Key::Escape => Some(ActionKey::Escape),
+        Key::Tab if ev.mods.shift => Some(ActionKey::ShiftTab),
+        Key::Tab => Some(ActionKey::Tab),
+        Key::Delete if !s.app.search_focused => Some(ActionKey::Delete),
+        Key::Text(t) if t == " " && !s.app.has_open_modal() => Some(ActionKey::Space),
+        Key::Text(t)
+            if t == "/"
+                && !s.app.search_focused
+                && !s.app.has_open_modal()
+                && !ev.mods.cmd
+                && !ev.mods.ctrl
+                && !ev.mods.alt
+                && !ev.mods.logo =>
+        {
+            Some(ActionKey::FocusSearch)
+        }
+        Key::Text(t)
+            if !s.app.search_focused
+                && !s.app.has_open_modal()
+                && !ev.mods.cmd
+                && !ev.mods.ctrl
+                && !ev.mods.alt
+                && !ev.mods.logo
+                && !t.is_empty()
+                && t != " "
+                && t != "/"
+                && !t.chars().any(char::is_control) =>
+        {
+            s.app.search_focused = true;
+            s.search_edit.insert(t);
+            s.app.set_search(s.search_edit.text.clone());
+            tx.focus("search-input", true);
+            s.scroll_selected_into_view(tx);
+            return true;
+        }
+        _ => None,
+    };
+
+    let Some(key) = action else {
+        return false;
+    };
+    dispatch_action_key(s, key, tx)
 }
 
 pub fn seed_demo_data(s: &mut UiModel) {
