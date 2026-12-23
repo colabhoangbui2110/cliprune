@@ -674,6 +674,9 @@ fn arrow_navigation_scrolls_selected_card_into_view() {
         rt.key(KeyEvent::from(Key::Right));
         rt.frame(1.0 / 60.0);
     }
+    for _ in 0..35 {
+        rt.frame(1.0 / 60.0);
+    }
     assert_eq!(rt.state.app.selected_index, 8);
     assert!(
         rt.scroll_offset_f64("strip-scroll").unwrap().0 > 0.0,
@@ -683,6 +686,9 @@ fn arrow_navigation_scrolls_selected_card_into_view() {
 
     for _ in 0..8 {
         rt.key(KeyEvent::from(Key::Left));
+        rt.frame(1.0 / 60.0);
+    }
+    for _ in 0..35 {
         rt.frame(1.0 / 60.0);
     }
     assert_eq!(rt.state.app.selected_index, 0);
@@ -697,6 +703,9 @@ fn arrow_navigation_scrolls_selected_card_into_view() {
     rt.frame(1.0 / 60.0);
     for _ in 0..10 {
         rt.key(KeyEvent::from(Key::Down));
+        rt.frame(1.0 / 60.0);
+    }
+    for _ in 0..35 {
         rt.frame(1.0 / 60.0);
     }
     assert_eq!(rt.state.app.selected_index, 10);

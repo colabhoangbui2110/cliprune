@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use rune::tok::{self, TextStyle, motion, radius};
 use rune::{
-    Color, Cx, El, Image, ImageCache, Key, KeyEvent, ScrollSpec, SurfaceFit, TextEdit, Tx, col,
-    el, row, text, text_input,
+    Color, Curve, Cx, Easing, El, Image, ImageCache, Key, KeyEvent, ScrollSpec, Shadow,
+    SurfaceFit, TextEdit, Transition, Tx, col, el, row, text, text_input,
 };
 
 use crate::classify::{
@@ -88,6 +88,31 @@ pub fn target_size_for_placement(
     }
 }
 
+fn reveal_axis_offset(
+    cur: f32,
+    start: f32,
+    extent: f32,
+    viewport: f32,
+    margin: f32,
+    max: f32,
+) -> Option<f32> {
+    if !viewport.is_finite() || viewport <= 0.0 || !max.is_finite() || max <= 0.0 {
+        return None;
+    }
+    let eff_margin = margin.min(((viewport - extent) * 0.5).max(0.0));
+    let min_visible = cur + eff_margin;
+    let max_visible = cur + viewport - eff_margin;
+    let target = if start < min_visible {
+        start - eff_margin
+    } else if start + extent > max_visible {
+        start + extent + eff_margin - viewport
+    } else {
+        return None;
+    };
+    let clamped = target.clamp(0.0, max);
+    ((clamped - cur).abs() > 0.5).then_some(clamped)
+}
+
 impl UiModel {
     pub fn new(app: AppState, shortcut_cmd: String) -> Self {
         let ydotool_status = if app.ydotool_ok {
@@ -144,12 +169,67 @@ impl UiModel {
             return;
         }
         let idx = self.app.selected_index.min(self.app.clips.len() - 1);
-        let (scope, key) = match self.app.settings.layout {
-            LayoutKind::BottomStrip => ("strip-scroll", format!("clip-card-{idx}")),
-            LayoutKind::Spotlight => ("spotlight-list", format!("sp-row-{idx}")),
-            LayoutKind::FloatingDock => ("dock-scroll", format!("clip-card-{idx}")),
+        let (scope, key, horizontal, pad, extent, gap, margin) = match self.app.settings.layout {
+            LayoutKind::BottomStrip => (
+                "strip-scroll",
+                format!("clip-card-{idx}"),
+                true,
+                4.0,
+                276.0,
+                12.0,
+                44.0,
+            ),
+            LayoutKind::Spotlight => (
+                "spotlight-list",
+                format!("sp-row-{idx}"),
+                false,
+                8.0,
+                42.0,
+                4.0,
+                16.0,
+            ),
+            LayoutKind::FloatingDock if self.app.settings.dock_edge.is_vertical() => (
+                "dock-scroll",
+                format!("clip-card-{idx}"),
+                false,
+                4.0,
+                166.0,
+                8.0,
+                16.0,
+            ),
+            LayoutKind::FloatingDock => (
+                "dock-scroll",
+                format!("clip-card-{idx}"),
+                true,
+                4.0,
+                248.0,
+                10.0,
+                44.0,
+            ),
         };
-        tx.scroll_into_view_in(scope, key);
+        tx.read_scroll_offset(scope, move |_s: &mut UiModel, pos, tx| {
+            if let Some(pos) = pos {
+                let axis = usize::from(!horizontal);
+                let start = pad + (idx as f32) * (extent + gap);
+                if let Some(target) = reveal_axis_offset(
+                    pos.offset[axis],
+                    start,
+                    extent,
+                    pos.viewport[axis],
+                    margin,
+                    pos.max[axis],
+                ) {
+                    if horizontal {
+                        tx.scroll_to_with(scope, target, 0.0, motion::SNAPPY);
+                    } else {
+                        tx.scroll_to_with(scope, 0.0, target, motion::SNAPPY);
+                    }
+                }
+                tx.live_only();
+            } else {
+                tx.scroll_into_view_in(scope, key);
+            }
+        });
     }
 
     pub fn set_shortcut_binding(&mut self, binding: String) {
@@ -1338,6 +1418,26 @@ fn clip_card(s: &UiModel, idx: usize, clip: &Clip, p: Palette, mode: CardMode, n
         )
         .child(footer_actions);
 
+    let card_shadow = if selected {
+        Shadow {
+            x: 0.0,
+            y: 6.0,
+            blur: 16.0,
+            spread: 0.0,
+            color: rgba(0.0, 0.0, 0.0, if p.dark { 0.42 } else { 0.16 }),
+            inset: false,
+        }
+    } else {
+        Shadow {
+            x: 0.0,
+            y: 2.0,
+            blur: 6.0,
+            spread: 0.0,
+            color: rgba(0.0, 0.0, 0.0, 0.0),
+            inset: false,
+        }
+    };
+
     let card = col()
         .key(format!("clip-card-{idx}"))
         .radius(radius::LG)
@@ -1357,15 +1457,46 @@ fn clip_card(s: &UiModel, idx: usize, clip: &Clip, p: Palette, mode: CardMode, n
                 p.border
             },
         )
+        .box_shadow(card_shadow)
+        .paint_order(if selected { 2 } else { 0 })
         .motion(motion::SNAPPY)
         .child(header)
         .child(body)
         .child(footer);
 
     match mode {
-        CardMode::Wide => card.w(276.0).h_full().max_h(244.0),
-        CardMode::Compact => card.w(248.0).h_full().max_h(232.0),
-        CardMode::Sidebar => card.w_full().h(166.0),
+        CardMode::Wide => {
+            let sized = card.w(276.0).h_full().max_h(232.0);
+            if selected {
+                sized.offset(0.0, -3.0).scale(1.015)
+            } else {
+                sized
+                    .offset(0.0, 0.0)
+                    .scale(1.0)
+                    .hover_scale(1.008)
+                    .press_scale(0.988)
+            }
+        }
+        CardMode::Compact => {
+            let sized = card.w(248.0).h_full().max_h(220.0);
+            if selected {
+                sized.offset(0.0, -3.0).scale(1.015)
+            } else {
+                sized
+                    .offset(0.0, 0.0)
+                    .scale(1.0)
+                    .hover_scale(1.008)
+                    .press_scale(0.988)
+            }
+        }
+        CardMode::Sidebar => {
+            let sized = card.w_full().h(166.0);
+            if selected {
+                sized.scale(1.008)
+            } else {
+                sized.scale(1.0).hover_scale(1.005).press_scale(0.99)
+            }
+        }
     }
 }
 
@@ -1437,8 +1568,13 @@ fn layout_bottom_strip(s: &UiModel, p: Palette, now: i64) -> El {
             .w_full()
             .grow(1.0)
             .gap(12.0)
+            .px(4.0)
+            .py(6.0)
+            .center_y()
             .scroll_x()
             .scroll_x_wheel(true)
+            .scroll_edge_fade(20.0)
+            .scroll_margin(44.0)
             .children(
                 s.app
                     .clips
@@ -1761,6 +1897,8 @@ fn layout_spotlight(s: &UiModel, p: Palette, now: i64) -> El {
             .gap(4.0)
             .padding(8.0)
             .scroll(ScrollSpec::default())
+            .scroll_edge_fade(14.0)
+            .scroll_margin(16.0)
             .children(s.app.clips.iter().enumerate().map(|(i, c)| {
                 let selected = i == s.app.selected_index;
                 let multi_order = s.app.multi_select_order(c.id);
@@ -1830,6 +1968,8 @@ fn layout_spotlight(s: &UiModel, p: Palette, now: i64) -> El {
                     )
                     .role("button")
                     .label(title.clone())
+                    .motion(motion::SNAPPY)
+                    .press_scale(0.992)
                     .on_press(move |m: &mut UiModel, tx: &mut Tx| {
                         if m.app.selected_index == i {
                             let fx = m.app.copy_clip_at(i, false, now_ms());
@@ -1973,7 +2113,24 @@ fn quick_look_drawer(
         .clip_rounded(radius::LG)
         .border(1.0, p.accent)
         .fill(p.surface)
+        .box_shadow(Shadow {
+            x: 0.0,
+            y: 12.0,
+            blur: 28.0,
+            spread: 0.0,
+            color: rgba(0.0, 0.0, 0.0, if p.dark { 0.45 } else { 0.18 }),
+            inset: false,
+        })
         .motion(motion::SNAPPY)
+        .transition(
+            Transition::scale(0.96)
+                .combined(Transition::offset(0.0, 8.0))
+                .combined(Transition::opacity()),
+        )
+        .transition_motion(
+            Curve::tween(0.16, Easing::EASE_OUT),
+            Curve::tween(0.11, Easing::EASE_IN),
+        )
         .child(inner);
     if fill_row {
         return drawer.grow(1.0).h_full();
@@ -2160,7 +2317,11 @@ fn layout_floating_dock(s: &UiModel, p: Palette, now: i64) -> El {
                 .w_full()
                 .grow(1.0)
                 .gap(8.0)
+                .px(4.0)
+                .py(4.0)
                 .scroll(ScrollSpec::default())
+                .scroll_edge_fade(14.0)
+                .scroll_margin(16.0)
                 .children(
                     s.app
                         .clips
@@ -2235,8 +2396,13 @@ fn layout_floating_dock(s: &UiModel, p: Palette, now: i64) -> El {
             .w_full()
             .grow(1.0)
             .gap(10.0)
+            .px(4.0)
+            .py(6.0)
+            .center_y()
             .scroll_x()
             .scroll_x_wheel(true)
+            .scroll_edge_fade(20.0)
+            .scroll_margin(44.0)
             .children(
                 s.app
                     .clips
@@ -3318,6 +3484,11 @@ pub fn view(s: &UiModel, cx: &mut Cx<UiModel>) -> El {
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .hit()
                 .fill(rgba(0.0, 0.0, 0.0, 0.48))
+                .transition(Transition::opacity())
+                .transition_motion(
+                    Curve::tween(0.14, Easing::EASE_OUT),
+                    Curve::tween(0.10, Easing::EASE_IN),
+                )
                 .center()
                 .child(quick_look_drawer(s, p, now, Some(780.0), Some(266.0), false)),
         );
