@@ -216,6 +216,8 @@ cliprune stack next                # Pop & copy next FIFO item (#1) without open
 cliprune settings                  # Open Settings modal
 cliprune pause | resume            # Pause / resume clipboard recording
 cliprune autostart [on|off|status] # Enable / disable / inspect login autostart
+cliprune update [--check]          # Check or apply updates (uses delta .patch when applicable)
+cliprune version                   # Print current version
 cliprune status                    # Print JSON daemon status
 cliprune quit                      # Stop daemon cleanly
 ```

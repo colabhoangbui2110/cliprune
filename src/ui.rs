@@ -22,6 +22,7 @@ use crate::store::{
     AutoPasteMode, Clip, DockEdge, LayoutKind, NewClip, QueryTab, SecretFilter, ThemeMode,
     TimeFilter,
 };
+use crate::updater::{CURRENT_VERSION, UpdateInfo, UpdateStatus};
 
 const PINBOARD_COLORS: [&str; 6] = [
     "#8b5cf6", "#10b981", "#3b82f6", "#f97316", "#ec4899", "#eab308",
@@ -42,6 +43,8 @@ pub struct UiModel {
     pub copy_merged_sink: Option<Arc<dyn Fn(&str, &str, &mut Tx) + Send + Sync>>,
     pub autostart_enabled: bool,
     pub autostart_toggle: Option<Arc<dyn Fn(bool) -> Result<bool, String> + Send + Sync>>,
+    pub update_check: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub update_apply: Option<Arc<dyn Fn(UpdateInfo) + Send + Sync>>,
     pub shortcut_cmd: String,
     pub shortcut_binding: String,
     pub shortcut_edit: TextEdit,
@@ -137,6 +140,8 @@ impl UiModel {
             copy_merged_sink: None,
             autostart_enabled: false,
             autostart_toggle: None,
+            update_check: None,
+            update_apply: None,
             shortcut_cmd,
             shortcut_binding,
             shortcut_edit,
@@ -934,7 +939,7 @@ fn top_toolbar(s: &UiModel, p: Palette, compact: bool) -> El {
         m.emit_effects(fx, tx);
     });
 
-    let right_controls = row()
+    let mut right_controls = row()
         .gap(6.0)
         .center_y()
         .child(
@@ -949,40 +954,59 @@ fn top_toolbar(s: &UiModel, p: Palette, compact: bool) -> El {
             )
             .on_press(|m: &mut UiModel| m.app.set_tab(QueryTab::Stack)),
         )
-        .child(pause_btn)
-        .child(
-            row()
-                .key("settings-btn")
-                .role("button")
-                .label("Settings")
-                .size(30.0, 30.0)
-                .center()
-                .radius(999.0)
-                .fill(if s.app.settings_open {
-                    p.accent
-                } else {
-                    p.pill
-                })
-                .hover_fill(if s.app.settings_open {
-                    p.accent
-                } else {
-                    p.pill_hover
-                })
-                .border(1.0, p.border)
-                .on_press(|m: &mut UiModel, tx: &mut Tx| {
+        .child(pause_btn);
+    if let UpdateStatus::Available(ref info) = s.app.update_status {
+        right_controls = right_controls.child(
+            pill_button_h(
+                "update-available-pill",
+                format!("↑ v{}", info.latest_version),
+                true,
+                p.success,
+                p,
+                30.0,
+                11.5,
+            )
+            .on_press(|m: &mut UiModel, tx: &mut Tx| {
+                if !m.app.settings_open {
                     let fx = m.app.handle_key(ActionKey::OpenSettings, now_ms());
                     m.emit_effects(fx, tx);
-                })
-                .child(
-                    text("⚙")
-                        .font(TextStyle::new(15.0, 500.0))
-                        .color(if s.app.settings_open {
-                            Color::WHITE
-                        } else {
-                            p.text
-                        }),
-                ),
+                }
+            }),
         );
+    }
+    let right_controls = right_controls.child(
+        row()
+            .key("settings-btn")
+            .role("button")
+            .label("Settings")
+            .size(30.0, 30.0)
+            .center()
+            .radius(999.0)
+            .fill(if s.app.settings_open {
+                p.accent
+            } else {
+                p.pill
+            })
+            .hover_fill(if s.app.settings_open {
+                p.accent
+            } else {
+                p.pill_hover
+            })
+            .border(1.0, p.border)
+            .on_press(|m: &mut UiModel, tx: &mut Tx| {
+                let fx = m.app.handle_key(ActionKey::OpenSettings, now_ms());
+                m.emit_effects(fx, tx);
+            })
+            .child(
+                text("⚙")
+                    .font(TextStyle::new(15.0, 500.0))
+                    .color(if s.app.settings_open {
+                        Color::WHITE
+                    } else {
+                        p.text
+                    }),
+            ),
+    );
 
     row()
         .w_full()
@@ -2324,45 +2348,64 @@ fn sidebar_toolbar(s: &UiModel, p: Palette) -> El {
         m.emit_effects(fx, tx);
     });
 
-    let top_row = row()
+    let mut top_row = row()
         .w_full()
         .gap(6.0)
         .center_y()
         .child(search_bar(s, p, None, true))
-        .child(pause_btn)
-        .child(
-            row()
-                .key("settings-btn")
-                .role("button")
-                .label("Settings")
-                .size(30.0, 30.0)
-                .center()
-                .radius(999.0)
-                .fill(if s.app.settings_open {
-                    p.accent
-                } else {
-                    p.pill
-                })
-                .hover_fill(if s.app.settings_open {
-                    p.accent
-                } else {
-                    p.pill_hover
-                })
-                .border(1.0, p.border)
-                .on_press(|m: &mut UiModel, tx: &mut Tx| {
+        .child(pause_btn);
+    if let UpdateStatus::Available(ref info) = s.app.update_status {
+        top_row = top_row.child(
+            pill_button_h(
+                "update-available-pill",
+                format!("↑ v{}", info.latest_version),
+                true,
+                p.success,
+                p,
+                28.0,
+                11.0,
+            )
+            .on_press(|m: &mut UiModel, tx: &mut Tx| {
+                if !m.app.settings_open {
                     let fx = m.app.handle_key(ActionKey::OpenSettings, now_ms());
                     m.emit_effects(fx, tx);
-                })
-                .child(
-                    text("⚙")
-                        .font(TextStyle::new(15.0, 500.0))
-                        .color(if s.app.settings_open {
-                            Color::WHITE
-                        } else {
-                            p.text
-                        }),
-                ),
+                }
+            }),
         );
+    }
+    let top_row = top_row.child(
+        row()
+            .key("settings-btn")
+            .role("button")
+            .label("Settings")
+            .size(30.0, 30.0)
+            .center()
+            .radius(999.0)
+            .fill(if s.app.settings_open {
+                p.accent
+            } else {
+                p.pill
+            })
+            .hover_fill(if s.app.settings_open {
+                p.accent
+            } else {
+                p.pill_hover
+            })
+            .border(1.0, p.border)
+            .on_press(|m: &mut UiModel, tx: &mut Tx| {
+                let fx = m.app.handle_key(ActionKey::OpenSettings, now_ms());
+                m.emit_effects(fx, tx);
+            })
+            .child(
+                text("⚙")
+                    .font(TextStyle::new(15.0, 500.0))
+                    .color(if s.app.settings_open {
+                        Color::WHITE
+                    } else {
+                        p.text
+                    }),
+            ),
+    );
 
     let subbar_row = row()
         .w_full()
@@ -2882,6 +2925,81 @@ fn settings_modal(s: &UiModel, p: Palette) -> El {
                         ),
                 ),
         )
+        .child({
+            let (status_text, status_color) = match &s.app.update_status {
+                UpdateStatus::Idle => (format!("ClipRune v{CURRENT_VERSION}"), p.muted),
+                UpdateStatus::Checking => ("Đang kiểm tra bản cập nhật...".to_string(), p.muted),
+                UpdateStatus::UpToDate { .. } => (
+                    format!("ClipRune v{CURRENT_VERSION} · Đã mới nhất"),
+                    p.success,
+                ),
+                UpdateStatus::Available(info) => (
+                    format!(
+                        "Có bản v{} ({} · {})",
+                        info.latest_version,
+                        info.method.label(),
+                        format_bytes(info.download_size as usize)
+                    ),
+                    p.success,
+                ),
+                UpdateStatus::Applying { version, stage } => {
+                    (format!("Đang cập nhật v{version}: {stage}"), p.accent)
+                }
+                UpdateStatus::Restarting { version, .. } => (
+                    format!("Đã cập nhật v{version} · Đang khởi động lại..."),
+                    p.success,
+                ),
+                UpdateStatus::Error(msg) => (
+                    format!("Lỗi cập nhật: {}", truncate_chars(msg, 44)),
+                    p.danger,
+                ),
+            };
+            let action_el = match s.app.update_status.clone() {
+                UpdateStatus::Available(info) => {
+                    action_btn_primary("update-apply-btn", "Cập nhật ngay", p, false, true)
+                        .on_press(move |m: &mut UiModel| {
+                            if let Some(ref apply_fn) = m.update_apply {
+                                m.app.update_status = UpdateStatus::Applying {
+                                    version: info.latest_version.clone(),
+                                    stage: "Chuẩn bị...".to_string(),
+                                };
+                                apply_fn(info.clone());
+                            }
+                        })
+                }
+                UpdateStatus::Checking
+                | UpdateStatus::Applying { .. }
+                | UpdateStatus::Restarting { .. } => {
+                    pill_button("update-busy-pill", "Đang xử lý...", false, p.accent, p)
+                }
+                _ => pill_button("update-check-btn", "Kiểm tra", false, p.accent, p).on_press(
+                    |m: &mut UiModel| {
+                        m.app.update_status = UpdateStatus::Checking;
+                        if let Some(ref check_fn) = m.update_check {
+                            check_fn();
+                        }
+                    },
+                ),
+            };
+            row()
+                .justify_between()
+                .center_y()
+                .child(
+                    col()
+                        .gap(2.0)
+                        .child(
+                            text("Phiên bản & Cập nhật")
+                                .font(TextStyle::new(12.0, 600.0))
+                                .color(p.muted),
+                        )
+                        .child(
+                            text(status_text)
+                                .font(TextStyle::new(11.0, 500.0))
+                                .color(status_color),
+                        ),
+                )
+                .child(action_el)
+        })
         .child(
             row()
                 .justify_between()

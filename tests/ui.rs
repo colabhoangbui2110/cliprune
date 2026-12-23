@@ -1193,3 +1193,69 @@ fn large_and_odd_aspect_images_do_not_break_quick_look_or_card_layout() {
         "spotlight image box collapsed: {img_box:?}"
     );
 }
+
+#[test]
+fn settings_update_controls_and_toolbar_badge_work() {
+    use cliprune::updater::{UpdateInfo, UpdateMethod, UpdateStatus};
+    use std::sync::{Arc, Mutex};
+
+    let (_tmp, mut model) = make_model("update-ui");
+    let checked = Arc::new(Mutex::new(0usize));
+    let checked_cb = Arc::clone(&checked);
+    model.update_check = Some(Arc::new(move || {
+        *checked_cb.lock().unwrap() += 1;
+    }));
+    let applied = Arc::new(Mutex::new(Vec::<String>::new()));
+    let applied_cb = Arc::clone(&applied);
+    model.update_apply = Some(Arc::new(move |info: UpdateInfo| {
+        applied_cb.lock().unwrap().push(info.latest_version);
+    }));
+
+    let env = Env { system_dark: true, scale: 1.0 };
+    let mut rt = Runtime::new(model, view, (1280.0, 620.0), env);
+    rt.frame(0.0);
+    assert!(rt.find("update-available-pill").is_none());
+
+    // Open Settings and trigger manual check.
+    rt.click("settings-btn");
+    rt.frame(1.0 / 60.0);
+    rt.click("update-check-btn");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(*checked.lock().unwrap(), 1);
+    assert_eq!(rt.state.app.update_status, UpdateStatus::Checking);
+    assert!(rt.find("update-busy-pill").is_some());
+
+    // Simulate update available -> badge shows in toolbar and apply button works.
+    let info = UpdateInfo {
+        current_version: "0.1.6".into(),
+        latest_version: "0.1.7".into(),
+        tag: "v0.1.7".into(),
+        release_url: "https://github.com/colabhoangbui2110/cliprune/releases/tag/v0.1.7".into(),
+        notes_summary: "Delta patch test".into(),
+        method: UpdateMethod::DeltaPatch,
+        download_size: 42_000,
+        extension_changed: false,
+        manifest: None,
+        fallback_tarball_url: None,
+        fallback_tarball_sha256: None,
+    };
+    rt.update(|s, _| {
+        s.app.settings_open = false;
+        s.app.update_status = UpdateStatus::Available(info);
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("update-available-pill").is_some());
+
+    rt.click("update-available-pill");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.app.settings_open);
+    assert!(rt.find("update-apply-btn").is_some());
+
+    rt.click("update-apply-btn");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(*applied.lock().unwrap(), vec!["0.1.7"]);
+    assert!(matches!(
+        rt.state.app.update_status,
+        UpdateStatus::Applying { .. }
+    ));
+}

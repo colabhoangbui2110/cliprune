@@ -3,12 +3,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use cliprune::autostart;
 use cliprune::shortcut;
+use cliprune::updater::{self, UpdateInfo, UpdateStatus};
 use cliprune::classify::ClipKind;
 use cliprune::clipboard::{
     IngestPayload, SELF_COPY_SUPPRESS_MS, SelfCopyGuard, build_new_clip_from_ingest,
@@ -272,6 +274,10 @@ fn run_daemon(show_on_start: bool) -> i32 {
     let ipc_slot: Arc<Mutex<Option<Arc<IpcServer>>>> = Arc::new(Mutex::new(Some(Arc::clone(&server))));
 
     let autostart_dir = autostart::default_autostart_dir();
+    let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("cliprune"));
+    let ext_dir = updater::default_extension_dir();
+    let restart_requested = Arc::new(AtomicBool::new(false));
+    let update_in_flight = Arc::new(AtomicBool::new(false));
     let toggle_cmd = shortcut_command();
     let mut model = UiModel::new(app_state, toggle_cmd.clone());
     if let Some(binding) = shortcut::read_gnome_binding() {
@@ -335,6 +341,171 @@ fn run_daemon(show_on_start: bool) -> i32 {
 
     let handle = app.handle();
     *blur_handle_cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle.clone());
+
+    // Wire live update check/apply callbacks on UiModel.
+    let chk_handle = handle.clone();
+    let chk_exe = exe_path.clone();
+    let chk_ext = ext_dir.clone();
+    let chk_busy = Arc::clone(&update_in_flight);
+    let update_check_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        if chk_busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let h = chk_handle.clone();
+        let exe = chk_exe.clone();
+        let ext = chk_ext.clone();
+        let busy = Arc::clone(&chk_busy);
+        thread::spawn(move || {
+            let res = updater::check_for_update(&exe, &ext, updater::DEFAULT_REPO);
+            h.update(move |s, _| {
+                let now = now_ms();
+                match res {
+                    Ok(Some(info)) => {
+                        let ver = info.latest_version.clone();
+                        let method = info.method.label();
+                        s.app.update_status = UpdateStatus::Available(info);
+                        s.app.set_toast(format!("Có bản mới v{ver} ({method})"), now);
+                    }
+                    Ok(None) => {
+                        s.app.update_status = UpdateStatus::UpToDate { checked_at_ms: now };
+                        s.app.set_toast("Bạn đang dùng phiên bản mới nhất", now);
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        s.app.update_status = UpdateStatus::Error(msg.clone());
+                        s.app.set_toast(format!("Lỗi kiểm tra cập nhật: {msg}"), now);
+                    }
+                }
+            });
+            busy.store(false, Ordering::SeqCst);
+        });
+    });
+
+    let app_handle_upd = handle.clone();
+    let app_exe = exe_path.clone();
+    let app_ext = ext_dir.clone();
+    let app_busy = Arc::clone(&update_in_flight);
+    let app_restart = Arc::clone(&restart_requested);
+    let update_apply_cb: Arc<dyn Fn(UpdateInfo) + Send + Sync> = Arc::new(move |info| {
+        if app_busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let h = app_handle_upd.clone();
+        let exe = app_exe.clone();
+        let ext = app_ext.clone();
+        let busy = Arc::clone(&app_busy);
+        let restart = Arc::clone(&app_restart);
+        thread::spawn(move || {
+            let ver = info.latest_version.clone();
+            let stage_h = h.clone();
+            let stage_ver = ver.clone();
+            let res = updater::apply_update(&info, &exe, &ext, updater::DEFAULT_REPO, |stage| {
+                let stage_s = stage.to_string();
+                let v = stage_ver.clone();
+                stage_h.update(move |s, _| {
+                    s.app.update_status = UpdateStatus::Applying {
+                        version: v,
+                        stage: stage_s,
+                    };
+                });
+            });
+            match res {
+                Ok(outcome) => {
+                    restart.store(true, Ordering::SeqCst);
+                    let quit_h = h.clone();
+                    h.update(move |s, _| {
+                        let now = now_ms();
+                        s.app.update_status = UpdateStatus::Restarting {
+                            version: outcome.version.clone(),
+                            method: outcome.method,
+                            extension_changed: outcome.extension_updated,
+                        };
+                        let toast = if outcome.extension_updated {
+                            format!(
+                                "Đã cập nhật v{} — đăng xuất/đăng nhập lại để tải extension mới",
+                                outcome.version
+                            )
+                        } else if outcome.extension_symlink_skipped {
+                            format!(
+                                "Đã cập nhật v{} ({}) — extension symlink được giữ nguyên",
+                                outcome.version,
+                                outcome.method.label()
+                            )
+                        } else {
+                            format!(
+                                "Đã cập nhật v{} ({}) — đang khởi động lại...",
+                                outcome.version,
+                                outcome.method.label()
+                            )
+                        };
+                        s.app.set_toast(toast, now);
+                    });
+                    thread::sleep(Duration::from_millis(400));
+                    quit_h.quit();
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    h.update(move |s, _| {
+                        s.app.update_status = UpdateStatus::Error(msg.clone());
+                        s.app.set_toast(format!("Cập nhật thất bại: {msg}"), now_ms());
+                    });
+                }
+            }
+            busy.store(false, Ordering::SeqCst);
+        });
+    });
+
+    handle.update(move |s, _| {
+        s.update_check = Some(update_check_cb);
+        s.update_apply = Some(update_apply_cb);
+    });
+
+    // Silent periodic background update check (15s after startup, then every 6h).
+    let bg_handle = handle.clone();
+    let bg_exe = exe_path.clone();
+    let bg_ext = ext_dir.clone();
+    let bg_busy = Arc::clone(&update_in_flight);
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(15));
+        loop {
+            let (tx_skip, rx_skip) = std::sync::mpsc::sync_channel(1);
+            let h_chk = bg_handle.clone();
+            h_chk.update(move |s, _| {
+                let already = matches!(
+                    s.app.update_status,
+                    UpdateStatus::Available(_)
+                        | UpdateStatus::Applying { .. }
+                        | UpdateStatus::Restarting { .. }
+                );
+                let _ = tx_skip.send(already);
+            });
+            let skip = rx_skip.recv_timeout(Duration::from_secs(2)).unwrap_or(false);
+            if !skip
+                && bg_busy
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                if let Ok(Some(info)) =
+                    updater::check_for_update(&bg_exe, &bg_ext, updater::DEFAULT_REPO)
+                {
+                    let ver = info.latest_version.clone();
+                    let method = info.method.label();
+                    bg_handle.update(move |s, _| {
+                        s.app.update_status = UpdateStatus::Available(info);
+                        s.app.set_toast(format!("Có bản mới v{ver} ({method})"), now_ms());
+                    });
+                }
+                bg_busy.store(false, Ordering::SeqCst);
+            }
+            thread::sleep(Duration::from_millis(updater::CHECK_INTERVAL_MS as u64));
+        }
+    });
 
     // Wire in-process multi-MIME copy-back + self-copy suppression.
     let copy_guard_ui = Arc::clone(&self_copy_guard);
@@ -823,6 +994,14 @@ fn run_daemon(show_on_start: bool) -> i32 {
     paste_shortcut_guard.restore_now();
     server.shutdown_in_place();
     *ipc_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    if restart_requested.load(Ordering::SeqCst) {
+        let _ = Command::new(&exe_path)
+            .arg("daemon")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
     0
 }
 
@@ -896,6 +1075,134 @@ fn main() {
         }
         Some("status") => send_cli(&sock, IpcRequest::Status, false),
         Some("quit") => send_cli(&sock, IpcRequest::Quit, false),
+        Some("version" | "--version" | "-V") => {
+            println!("cliprune {}", updater::CURRENT_VERSION);
+            0
+        }
+        Some("update") => {
+            let check_only = args.iter().any(|a| a == "--check");
+            let exe = match std::env::current_exe() {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("cliprune: cannot locate executable: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let ext_dir = updater::default_extension_dir();
+            match updater::check_for_update(&exe, &ext_dir, updater::DEFAULT_REPO) {
+                Ok(None) => {
+                    println!("cliprune {} is up to date.", updater::CURRENT_VERSION);
+                    0
+                }
+                Ok(Some(info)) if check_only => {
+                    println!(
+                        "Update available: v{} -> v{} ({}, {} bytes)\n{}",
+                        info.current_version,
+                        info.latest_version,
+                        info.method.label(),
+                        info.download_size,
+                        info.release_url
+                    );
+                    0
+                }
+                Ok(Some(info)) => {
+                    println!(
+                        "Updating v{} -> v{} ({}, {} bytes)...",
+                        info.current_version,
+                        info.latest_version,
+                        info.method.label(),
+                        info.download_size
+                    );
+                    match updater::apply_update(&info, &exe, &ext_dir, updater::DEFAULT_REPO, |st| {
+                        println!("  {st}");
+                    }) {
+                        Ok(outcome) => {
+                            let daemon_running = send_request(&sock, &IpcRequest::Status).is_ok();
+                            if daemon_running {
+                                let _ = send_request(&sock, &IpcRequest::Quit);
+                                for _ in 0..30 {
+                                    if send_request(&sock, &IpcRequest::Status).is_err() {
+                                        break;
+                                    }
+                                    thread::sleep(Duration::from_millis(100));
+                                }
+                                match Command::new(&exe)
+                                    .arg("daemon")
+                                    .stdin(Stdio::null())
+                                    .stdout(Stdio::null())
+                                    .stderr(Stdio::null())
+                                    .spawn()
+                                {
+                                    Ok(_) => println!("Updated to v{} and restarted daemon.", outcome.version),
+                                    Err(e) => {
+                                        eprintln!("Updated to v{}, but failed to restart daemon: {e}", outcome.version);
+                                        std::process::exit(1);
+                                    }
+                                }
+                            } else {
+                                println!("Updated to v{} ({}).", outcome.version, outcome.method.label());
+                            }
+                            if outcome.extension_updated {
+                                println!("GNOME extension updated — log out and back in to reload it.");
+                            } else if outcome.extension_symlink_skipped {
+                                println!("GNOME extension is a symlink; left untouched.");
+                            }
+                            0
+                        }
+                        Err(e) => {
+                            eprintln!("cliprune: update failed: {e}");
+                            1
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("cliprune: update check failed: {e}");
+                    1
+                }
+            }
+        }
+        Some("patch-gen") => match (args.get(1), args.get(2), args.get(3)) {
+            (Some(old_bin), Some(new_bin), Some(out_patch)) => {
+                match updater::generate_patch_file(
+                    Path::new(old_bin),
+                    Path::new(new_bin),
+                    Path::new(out_patch),
+                ) {
+                    Ok((size, sha)) => {
+                        println!("{size} {sha}");
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("cliprune: patch-gen failed: {e}");
+                        1
+                    }
+                }
+            }
+            _ => {
+                eprintln!("Usage: cliprune patch-gen <old-bin> <new-bin> <out-patch>");
+                2
+            }
+        },
+        Some("ext-hash") => {
+            let dir = args
+                .get(1)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("gnome-extension/cliprune@cliprune.local"));
+            match updater::hash_extension_dir(&dir) {
+                Ok(Some(hash)) => {
+                    println!("{hash}");
+                    0
+                }
+                Ok(None) => {
+                    eprintln!("cliprune: no extension files found in {}", dir.display());
+                    1
+                }
+                Err(e) => {
+                    eprintln!("cliprune: ext-hash failed: {e}");
+                    1
+                }
+            }
+        }
         Some("stack") => match args.get(1).map(String::as_str) {
             Some("toggle") => send_cli(&sock, IpcRequest::StackToggle, false),
             Some("next") => send_cli(&sock, IpcRequest::StackNext, false),
@@ -909,7 +1216,7 @@ fn main() {
         },
         Some(other) => {
             eprintln!(
-                "Unknown command: {other}\nUsage: cliprune [daemon [--show] | toggle | show | hide | stack [toggle|next] | settings | pause | resume | status | quit]"
+                "Unknown command: {other}\nUsage: cliprune [daemon [--show] | toggle | show | hide | stack [toggle|next] | settings | pause | resume | autostart [on|off|status] | update [--check] | version | status | quit]"
             );
             2
         }

@@ -214,6 +214,8 @@ cliprune stack next                # Lấy và copy mục đầu tiên (#1 FIFO)
 cliprune settings                  # Mở cửa sổ Settings
 cliprune pause | resume            # Tạm dừng / tiếp tục ghi clipboard
 cliprune autostart [on|off|status] # Bật / tắt / xem trạng thái tự khởi động cùng máy
+cliprune update [--check]          # Kiểm tra hoặc cập nhật bản mới (tự dùng delta .patch khi phù hợp)
+cliprune version                   # In phiên bản hiện tại
 cliprune status                    # In trạng thái daemon dạng JSON
 cliprune quit                      # Dừng daemon sạch sẽ
 ```

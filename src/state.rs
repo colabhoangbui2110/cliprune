@@ -5,6 +5,7 @@ use crate::store::{
     AutoPasteMode, Clip, ClipQuery, DockEdge, LayoutKind, NewClip, Pinboard, QueryTab,
     SecretFilter, Settings, Store, StoreError, ThemeMode, TimeFilter,
 };
+use crate::updater::UpdateStatus;
 
 pub const BLUR_GRACE_MS: i64 = 250;
 pub const AUTO_PASTE_TOGGLE_SUPPRESS_MS: i64 = 800;
@@ -166,6 +167,7 @@ pub struct AppState {
     pub visible: bool,
     pub toast: Option<(String, i64)>,
     pub counts: (usize, usize, usize),
+    pub update_status: UpdateStatus,
 }
 
 impl AppState {
@@ -211,6 +213,7 @@ impl AppState {
             visible: false,
             toast: None,
             counts: (0, 0, 0),
+            update_status: UpdateStatus::Idle,
         };
         st.refresh()?;
         Ok(st)
