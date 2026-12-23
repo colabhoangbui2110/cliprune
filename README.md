@@ -1,5 +1,7 @@
 # ClipRune
 
+**🇻🇳 Tiếng Việt** | [🇬🇧 English](README.en.md)
+
 Trình quản lý clipboard native cho Linux, render bằng GPU và lấy cảm hứng từ [Paste](https://pasteapp.io/), xây dựng bằng **Rust** và [`anomalyco/rune`](https://github.com/anomalyco/rune).
 
 ![ClipRune — Bottom Strip](docs/screenshots/bottom-strip-dark.png)
