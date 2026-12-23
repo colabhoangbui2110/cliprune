@@ -547,3 +547,21 @@ fn filter_panel_modal_shortcuts_escape_and_clear_filters() {
     assert_eq!(st.advanced_filter_count(), 0);
     assert_eq!(st.clips.len(), 2);
 }
+
+#[test]
+fn auto_paste_suppresses_toggle_within_window_and_allows_after() {
+    use cliprune::state::AUTO_PASTE_TOGGLE_SUPPRESS_MS;
+
+    let (_tmp, mut st) = make_state("paste-suppress");
+    st.visible = false;
+    assert!(!st.should_suppress_toggle(1000));
+
+    st.mark_auto_paste(1000);
+    assert!(st.should_suppress_toggle(1000));
+    assert!(st.should_suppress_toggle(1000 + AUTO_PASTE_TOGGLE_SUPPRESS_MS - 1));
+    assert!(!st.should_suppress_toggle(1000 + AUTO_PASTE_TOGGLE_SUPPRESS_MS));
+
+    // When already visible, Toggle must still be allowed to hide immediately.
+    st.visible = true;
+    assert!(!st.should_suppress_toggle(1100));
+}

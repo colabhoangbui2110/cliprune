@@ -7,6 +7,7 @@ use crate::store::{
 };
 
 pub const BLUR_GRACE_MS: i64 = 250;
+pub const AUTO_PASTE_TOGGLE_SUPPRESS_MS: i64 = 800;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BridgeStatus {
@@ -148,6 +149,7 @@ pub struct AppState {
     pub ext_can_paste: bool,
     pub ydotool_ok: bool,
     pub last_shown_at_ms: i64,
+    pub suppress_toggle_until_ms: i64,
     pub show_generation: u64,
     pub has_focused: bool,
     pub visible: bool,
@@ -192,6 +194,7 @@ impl AppState {
             ext_can_paste: false,
             ydotool_ok,
             last_shown_at_ms: 0,
+            suppress_toggle_until_ms: 0,
             show_generation: 0,
             has_focused: false,
             visible: false,
@@ -528,6 +531,14 @@ impl AppState {
 
     pub fn should_apply_delayed_hide(&self, generation: u64) -> bool {
         !self.visible && self.show_generation == generation
+    }
+
+    pub fn mark_auto_paste(&mut self, now_ms: i64) {
+        self.suppress_toggle_until_ms = now_ms + AUTO_PASTE_TOGGLE_SUPPRESS_MS;
+    }
+
+    pub fn should_suppress_toggle(&self, now_ms: i64) -> bool {
+        !self.visible && now_ms < self.suppress_toggle_until_ms
     }
 
     pub fn on_show(&mut self, now_ms: i64, tab: Option<QueryTab>) -> Vec<UiEffect> {

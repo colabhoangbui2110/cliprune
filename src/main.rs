@@ -163,6 +163,47 @@ fn open_with_token(handle: &rune::AppHandle<UiModel>, token: Option<String>) {
     handle.focus();
 }
 
+fn dispatch_auto_paste(
+    server_opt: Option<Arc<IpcServer>>,
+    ydotool_ok: bool,
+    paste_guard: Arc<shortcut::PasteShortcutGuard>,
+    err_handle: Option<rune::AppHandle<UiModel>>,
+) {
+    let (generation, suspended) = paste_guard.suspend_for_paste();
+    if suspended {
+        // Let gsd-media-keys process UngrabAccelerator before synthetic keys fire.
+        thread::sleep(Duration::from_millis(40));
+    }
+    if let Some(ref server) = server_opt
+        && server.extension_can_paste()
+    {
+        server.push_to_extension(&ExtPush::Paste);
+        if suspended {
+            // Covers extension 120ms delay + 25ms key hold + safety margin.
+            thread::sleep(Duration::from_millis(280));
+            paste_guard.restore_after_paste(generation);
+        }
+    } else if ydotool_ok {
+        if let Err(err) = trigger_ydotool_paste() {
+            eprintln!("cliprune: ydotool failed: {err}");
+            if let Some(h) = err_handle {
+                h.update(|s, _| {
+                    s.app.set_toast(
+                        "Auto-paste lỗi: hãy đăng xuất/đăng nhập lại để bật GNOME/ydotool",
+                        now_ms(),
+                    );
+                });
+            }
+        }
+        if suspended {
+            thread::sleep(Duration::from_millis(80));
+            paste_guard.restore_after_paste(generation);
+        }
+    } else if suspended {
+        paste_guard.restore_after_paste(generation);
+    }
+}
+
 fn run_daemon(show_on_start: bool) -> i32 {
     let sock_path = default_socket_path();
     let temp_dir = default_temp_image_dir();
@@ -225,6 +266,7 @@ fn run_daemon(show_on_start: bool) -> i32 {
     let initial_paused = app_state.settings.paused;
 
     let self_copy_guard = Arc::new(Mutex::new(SelfCopyGuard::new(SELF_COPY_SUPPRESS_MS)));
+    let paste_shortcut_guard = Arc::new(shortcut::PasteShortcutGuard::new());
     let data_control_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let tray_slot: Arc<Mutex<Option<rune::Tray>>> = Arc::new(Mutex::new(None));
     let ipc_slot: Arc<Mutex<Option<Arc<IpcServer>>>> = Arc::new(Mutex::new(Some(Arc::clone(&server))));
@@ -235,7 +277,9 @@ fn run_daemon(show_on_start: bool) -> i32 {
     if let Some(binding) = shortcut::read_gnome_binding() {
         model.set_shortcut_binding(binding);
     }
+    let apply_guard = Arc::clone(&paste_shortcut_guard);
     model.shortcut_apply = Some(Arc::new(move |raw: &str| {
+        apply_guard.discard_suspended();
         shortcut::apply_gnome_binding(raw, &toggle_cmd)
     }));
     model.autostart_enabled = autostart::is_enabled(&autostart_dir);
@@ -331,6 +375,7 @@ fn run_daemon(show_on_start: bool) -> i32 {
     let fx_handle = handle.clone();
     let fx_ipc = Arc::clone(&ipc_slot);
     let fx_tray = Arc::clone(&tray_slot);
+    let fx_paste_guard = Arc::clone(&paste_shortcut_guard);
     let effect_sink: Arc<dyn Fn(UiEffect) + Send + Sync> = Arc::new(move |effect: UiEffect| {
         match effect {
             UiEffect::SyncPlacement {
@@ -373,6 +418,7 @@ fn run_daemon(show_on_start: bool) -> i32 {
             } => {
                 let h = fx_handle.clone();
                 let ipc_copy = Arc::clone(&fx_ipc);
+                let paste_guard = Arc::clone(&fx_paste_guard);
                 // Give Wayland a brief tick to commit the selection offer before hiding,
                 // guarded by show_generation so a rapid re-open is never hidden.
                 thread::spawn(move || {
@@ -384,6 +430,9 @@ fn run_daemon(show_on_start: bool) -> i32 {
                         let dock_edge = s.app.settings.dock_edge;
                         let auto_paste =
                             hide_ok && s.app.settings.auto_paste == AutoPasteMode::Ydotool;
+                        if auto_paste {
+                            s.app.mark_auto_paste(now_ms());
+                        }
                         let ydotool_ok = s.app.ydotool_ok;
                         let _ = tx_g.send((hide_ok, layout, dock_edge, auto_paste, ydotool_ok));
                     });
@@ -392,7 +441,7 @@ fn run_daemon(show_on_start: bool) -> i32 {
                     {
                         h.hide();
                         let server_opt = ipc_copy.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                        let ext_pasted = if let Some(ref server) = server_opt {
+                        if let Some(ref server) = server_opt {
                             server.push_to_extension(&ExtPush::Place {
                                 layout,
                                 dock_edge,
@@ -402,27 +451,11 @@ fn run_daemon(show_on_start: bool) -> i32 {
                                 width: None,
                                 height: None,
                             });
-                            if auto_paste && server.extension_can_paste() {
-                                server.push_to_extension(&ExtPush::Paste);
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        };
-                        if auto_paste && !ext_pasted && ydotool_ok {
+                        }
+                        if auto_paste {
                             let err_h = h.clone();
                             thread::spawn(move || {
-                                if let Err(err) = trigger_ydotool_paste() {
-                                    eprintln!("cliprune: ydotool failed: {err}");
-                                    err_h.update(|s, _| {
-                                        s.app.set_toast(
-                                            "Auto-paste lỗi: hãy đăng xuất/đăng nhập lại để bật GNOME/ydotool",
-                                            now_ms(),
-                                        );
-                                    });
-                                }
+                                dispatch_auto_paste(server_opt, ydotool_ok, paste_guard, Some(err_h));
                             });
                         }
                     }
@@ -454,6 +487,7 @@ fn run_daemon(show_on_start: bool) -> i32 {
     let dispatch_dc = Arc::clone(&data_control_active);
     let dispatch_ipc = Arc::clone(&ipc_slot);
     let dispatch_tray = Arc::clone(&tray_slot);
+    let dispatch_paste_guard = Arc::clone(&paste_shortcut_guard);
 
     let dispatch_req: Arc<dyn Fn(IpcRequest) -> IpcResponse + Send + Sync> =
         Arc::new(move |req: IpcRequest| match req {
@@ -461,20 +495,26 @@ fn run_daemon(show_on_start: bool) -> i32 {
                 let (tx_v, rx_v) = std::sync::mpsc::sync_channel(1);
                 let h = dispatch_handle.clone();
                 h.update(move |s, tx| {
+                    let now = now_ms();
+                    if s.app.should_suppress_toggle(now) {
+                        let _ = tx_v.send(None);
+                        return;
+                    }
                     let show_now = !s.app.visible;
                     if show_now {
-                        let fx = s.app.on_show(now_ms(), None);
+                        let fx = s.app.on_show(now, None);
                         s.emit_effects(fx, tx);
                         tx.focus("cliprune-root", true);
                     } else {
                         let fx = s.app.on_hide();
                         s.emit_effects(fx, tx);
                     }
-                    let _ = tx_v.send(show_now);
+                    let _ = tx_v.send(Some(show_now));
                 });
                 match rx_v.recv_timeout(Duration::from_secs(2)) {
-                    Ok(true) => open_with_token(&dispatch_handle, activation_token),
-                    Ok(false) => dispatch_handle.hide(),
+                    Ok(Some(true)) => open_with_token(&dispatch_handle, activation_token),
+                    Ok(Some(false)) => dispatch_handle.hide(),
+                    Ok(None) => return IpcResponse::ok_msg("suppressed post-paste toggle"),
                     Err(_) => return IpcResponse::err("toggle timeout"),
                 }
                 IpcResponse::ok_msg("toggled")
@@ -514,34 +554,29 @@ fn run_daemon(show_on_start: bool) -> i32 {
                 let g = Arc::clone(&dispatch_guard);
                 let idir = dispatch_images.clone();
                 let ipc_next = Arc::clone(&dispatch_ipc);
+                let paste_guard = Arc::clone(&dispatch_paste_guard);
                 dispatch_handle.update(move |s, _| {
                     let res = match s.app.store.stack_pop_head() {
                         Ok(Some(clip)) => {
+                            let now = now_ms();
                             g.lock()
                                 .unwrap_or_else(|e| e.into_inner())
-                                .mark(&clip.hash, now_ms());
+                                .mark(&clip.hash, now);
                             let copy_res = copy_via_wl_copy(&clip, &idir, false);
                             let _ = s.app.refresh();
                             if copy_res.is_ok()
                                 && s.app.settings.auto_paste == AutoPasteMode::Ydotool
                             {
-                                let ext_pasted = ipc_next
+                                s.app.mark_auto_paste(now);
+                                let server_opt = ipc_next
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
-                                    .as_ref()
-                                    .is_some_and(|server| {
-                                        if server.extension_can_paste() {
-                                            server.push_to_extension(&ExtPush::Paste);
-                                            true
-                                        } else {
-                                            false
-                                        }
-                                    });
-                                if !ext_pasted && s.app.ydotool_ok {
-                                    thread::spawn(|| {
-                                        let _ = trigger_ydotool_paste();
-                                    });
-                                }
+                                    .clone();
+                                let ydotool_ok = s.app.ydotool_ok;
+                                let guard_copy = Arc::clone(&paste_guard);
+                                thread::spawn(move || {
+                                    dispatch_auto_paste(server_opt, ydotool_ok, guard_copy, None);
+                                });
                             }
                             match copy_res {
                                 Ok(()) => IpcResponse::ok_msg("copied next stack item"),
@@ -776,6 +811,7 @@ fn run_daemon(show_on_start: bool) -> i32 {
 
     rune::orderly_exit();
     app.run();
+    paste_shortcut_guard.restore_now();
     server.shutdown_in_place();
     *ipc_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
     0

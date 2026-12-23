@@ -1,4 +1,5 @@
 use std::process::Command;
+use std::sync::Mutex;
 
 pub const MEDIA_KEYS_SCHEMA: &str = "org.gnome.settings-daemon.plugins.media-keys";
 pub const CUSTOM_KB_SCHEMA: &str = "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding";
@@ -269,6 +270,122 @@ pub fn apply_gnome_binding(input: &str, toggle_cmd: &str) -> Result<String, Stri
     Ok(canonical)
 }
 
+pub fn is_paste_colliding_binding(binding: &str) -> bool {
+    matches!(
+        parse_to_gsettings_binding(binding).as_deref(),
+        Ok("<Control>v") | Ok("<Control><Shift>v")
+    )
+}
+
+fn find_colliding_cliprune_bindings() -> Vec<(String, String)> {
+    let Ok(existing_raw) = gsettings_get(MEDIA_KEYS_SCHEMA, "custom-keybindings") else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for path in parse_gsettings_strv(&existing_raw) {
+        let schema_path = format!("{CUSTOM_KB_SCHEMA}:{path}");
+        let Ok(cmd_raw) = gsettings_get(&schema_path, "command") else {
+            continue;
+        };
+        let cmd = cmd_raw.trim().trim_matches('\'');
+        if !cmd.to_ascii_lowercase().contains("cliprune") {
+            continue;
+        }
+        let Ok(bind_raw) = gsettings_get(&schema_path, "binding") else {
+            continue;
+        };
+        let binding = bind_raw.trim().trim_matches('\'');
+        if is_paste_colliding_binding(binding) {
+            found.push((path, binding.to_string()));
+        }
+    }
+    found
+}
+
+fn set_binding_at_path(path: &str, binding: &str) -> Result<(), String> {
+    let schema_path = format!("{CUSTOM_KB_SCHEMA}:{path}");
+    gsettings_set(&schema_path, "binding", binding)
+}
+
+#[derive(Default)]
+struct PasteGuardInner {
+    generation: u64,
+    suspended: Vec<(String, String)>,
+}
+
+/// Temporarily unbinds ClipRune GNOME shortcuts that collide with synthetic
+/// `Ctrl+V` / `Ctrl+Shift+V` paste events, restoring them right afterward.
+#[derive(Default)]
+pub struct PasteShortcutGuard {
+    inner: Mutex<PasteGuardInner>,
+}
+
+impl PasteShortcutGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn suspend_for_paste(&self) -> (u64, bool) {
+        self.suspend_with(find_colliding_cliprune_bindings, set_binding_at_path)
+    }
+
+    pub fn restore_after_paste(&self, generation: u64) {
+        self.restore_with(generation, set_binding_at_path);
+    }
+
+    pub fn restore_now(&self) {
+        self.restore_now_with(set_binding_at_path);
+    }
+
+    pub fn discard_suspended(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.generation = inner.generation.wrapping_add(1);
+        inner.suspended.clear();
+    }
+
+    fn suspend_with<F, S>(&self, finder: F, mut setter: S) -> (u64, bool)
+    where
+        F: FnOnce() -> Vec<(String, String)>,
+        S: FnMut(&str, &str) -> Result<(), String>,
+    {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.generation = inner.generation.wrapping_add(1);
+        let generation = inner.generation;
+        if inner.suspended.is_empty() {
+            for (path, binding) in finder() {
+                if setter(&path, "").is_ok() {
+                    inner.suspended.push((path, binding));
+                }
+            }
+        }
+        (generation, !inner.suspended.is_empty())
+    }
+
+    fn restore_with<S>(&self, generation: u64, mut setter: S)
+    where
+        S: FnMut(&str, &str) -> Result<(), String>,
+    {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.generation != generation {
+            return;
+        }
+        for (path, binding) in inner.suspended.drain(..) {
+            let _ = setter(&path, &binding);
+        }
+    }
+
+    fn restore_now_with<S>(&self, mut setter: S)
+    where
+        S: FnMut(&str, &str) -> Result<(), String>,
+    {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.generation = inner.generation.wrapping_add(1);
+        for (path, binding) in inner.suspended.drain(..) {
+            let _ = setter(&path, &binding);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,5 +444,108 @@ mod tests {
         assert!(serialized.contains("shutter-select/"));
         assert!(serialized.contains("copyq-toggle/"));
         assert!(serialized.contains("cliprune-toggle/"));
+    }
+
+    #[test]
+    fn detects_paste_colliding_bindings() {
+        assert!(is_paste_colliding_binding("<Control>v"));
+        assert!(is_paste_colliding_binding("<Primary>v"));
+        assert!(is_paste_colliding_binding("Ctrl+V"));
+        assert!(is_paste_colliding_binding("<Control><Shift>v"));
+        assert!(is_paste_colliding_binding("<Shift><Control>v"));
+        assert!(is_paste_colliding_binding("<Primary><Shift>v"));
+        assert!(is_paste_colliding_binding("Ctrl+Shift+V"));
+
+        assert!(!is_paste_colliding_binding("<Alt>v"));
+        assert!(!is_paste_colliding_binding("<Control><Alt>v"));
+        assert!(!is_paste_colliding_binding("<Super><Shift>v"));
+        assert!(!is_paste_colliding_binding("<Control>grave"));
+        assert!(!is_paste_colliding_binding(""));
+    }
+
+    #[test]
+    fn paste_shortcut_guard_handles_overlap_restore_and_discard() {
+        let guard = PasteShortcutGuard::new();
+        let mut log: Vec<(String, String)> = Vec::new();
+        let path = CLIPRUNE_KB_PATH.to_string();
+
+        // First suspend clears the colliding binding.
+        let (g1, s1) = guard.suspend_with(
+            || vec![(path.clone(), "<Control><Shift>v".into())],
+            |p, b| {
+                log.push((p.to_string(), b.to_string()));
+                Ok(())
+            },
+        );
+        assert!(s1);
+        assert_eq!(log, vec![(path.clone(), String::new())]);
+
+        // Overlapping second suspend bumps generation without re-clearing.
+        let (g2, s2) = guard.suspend_with(
+            || panic!("finder should not run while already suspended"),
+            |p, b| {
+                log.push((p.to_string(), b.to_string()));
+                Ok(())
+            },
+        );
+        assert!(s2);
+        assert_ne!(g1, g2);
+
+        // Stale g1 restore is ignored while g2 is still active.
+        guard.restore_with(g1, |p, b| {
+            log.push((p.to_string(), b.to_string()));
+            Ok(())
+        });
+        assert_eq!(log.len(), 1);
+
+        // Matching g2 restore puts the original binding back.
+        guard.restore_with(g2, |p, b| {
+            log.push((p.to_string(), b.to_string()));
+            Ok(())
+        });
+        assert_eq!(
+            log,
+            vec![
+                (path.clone(), String::new()),
+                (path.clone(), "<Control><Shift>v".into()),
+            ]
+        );
+
+        // discard_suspended prevents stale restore from overwriting a user change.
+        log.clear();
+        let (g3, _) = guard.suspend_with(
+            || vec![(path.clone(), "<Control>v".into())],
+            |p, b| {
+                log.push((p.to_string(), b.to_string()));
+                Ok(())
+            },
+        );
+        guard.discard_suspended();
+        guard.restore_with(g3, |p, b| {
+            log.push((p.to_string(), b.to_string()));
+            Ok(())
+        });
+        assert_eq!(log, vec![(path.clone(), String::new())]);
+
+        // restore_now synchronously restores regardless of generation.
+        log.clear();
+        let (_g4, _) = guard.suspend_with(
+            || vec![(path.clone(), "<Control><Shift>v".into())],
+            |p, b| {
+                log.push((p.to_string(), b.to_string()));
+                Ok(())
+            },
+        );
+        guard.restore_now_with(|p, b| {
+            log.push((p.to_string(), b.to_string()));
+            Ok(())
+        });
+        assert_eq!(
+            log,
+            vec![
+                (path.clone(), String::new()),
+                (path, "<Control><Shift>v".into()),
+            ]
+        );
     }
 }
