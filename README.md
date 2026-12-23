@@ -58,12 +58,12 @@ Trình quản lý clipboard native cho Linux, render bằng GPU và lấy cảm 
 
 ### Cách nhanh: Tải bản build sẵn từ GitHub Releases
 
-Tải `cliprune-v0.1.0-linux-x86_64.tar.gz` và `SHA256SUMS.txt` tại [GitHub Releases](https://github.com/colabhoangbui2110/cliprune/releases/latest):
+Tải `cliprune-v0.1.1-linux-x86_64.tar.gz` và `SHA256SUMS.txt` tại [GitHub Releases](https://github.com/colabhoangbui2110/cliprune/releases/latest):
 
 ```bash
 sha256sum -c SHA256SUMS.txt
-tar -xzf cliprune-v0.1.0-linux-x86_64.tar.gz
-cd cliprune-v0.1.0-linux-x86_64
+tar -xzf cliprune-v0.1.1-linux-x86_64.tar.gz
+cd cliprune-v0.1.1-linux-x86_64
 mkdir -p "$HOME/.local/bin"
 install -m 755 cliprune "$HOME/.local/bin/cliprune"
 ./scripts/install-gnome-ext.sh   # Chỉ cần trên GNOME Wayland
@@ -169,9 +169,10 @@ Bỏ qua bước extension GNOME. Chỉ cần đã cài `wl-clipboard` ở Bư�
      - Không nên đặt phím mở là `Ctrl+V` nếu bạn định bật Auto-paste (`ydotool`) vì sẽ xung đột với phím dán hệ thống.
      - Khi bật bộ gõ tiếng Việt (Unikey/IBus), tổ hợp `Ctrl+Alt+V` hoặc `Alt+V` thường ổn định hơn `Super+Shift+V` trong một số ứng dụng Electron.
 
-### Bước 6 (Tùy chọn): Cài `ydotool` để bật tự động dán (Auto-paste)
+### Bước 6 (Tùy chọn): Tự động dán thẳng vào con trỏ (Auto-paste)
 
-Mặc định ClipRune ở chế độ **Copy only** (chọn thẻ là copy vào clipboard, sau đó bạn tự bấm dán). Để bấm `Enter` là dán thẳng vào ứng dụng đang mở:
+- **Trên GNOME Wayland:** ClipRune hỗ trợ **tự động dán gốc ngay qua extension đi kèm** (`Clutter.VirtualInputDevice`) — không cần cài `ydotool` hay cấp quyền `sudo`. Chỉ cần đăng xuất/đăng nhập lại một lần sau khi cài hoặc cập nhật extension, rồi mở **Settings (`Ctrl+,`) → Auto-paste → `Tự động dán (GNOME)`**. Extension tự gửi **`Ctrl+Shift+V`** cho terminal (GNOME Terminal, Ptyxis, Alacritty, Kitty, Konsole, WezTerm, Foot, Ghostty...) và **`Ctrl+V`** cho ứng dụng thường (vì vậy nên đặt phím mở nhanh là `Alt+V` hoặc `Ctrl+Alt+V` để không trùng).
+- **Trên Sway / Hyprland / Niri (wlroots):** dùng `ydotool` làm fallback theo các bước bên dưới:
 
 1. Cài `ydotool` (đã gồm dịch vụ `ydotoold`):
    ```bash
@@ -193,9 +194,9 @@ Mặc định ClipRune ở chế độ **Copy only** (chọn thẻ là copy vào
    systemctl --user status ydotool
    ```
 
-4. Khởi động lại daemon ClipRune (`cliprune quit && setsid -f cliprune daemon >/tmp/cliprune-daemon.log 2>&1`), mở **Settings (`Ctrl+,`) → Auto-paste → `ydotool (Installed)`**.
+4. Khởi động lại daemon ClipRune (`cliprune quit && setsid -f cliprune daemon >/tmp/cliprune-daemon.log 2>&1`), mở **Settings (`Ctrl+,`) → Auto-paste → `Tự động dán (ydotool)`**.
 
-> Lưu ý: `ydotool` hiện gửi tổ hợp `Ctrl+V` (hoạt động tốt ở trình duyệt, editor, chat; trên terminal Linux dùng `Ctrl+Shift+V` bạn vẫn cần dán thủ công).
+> Lưu ý: Fallback `ydotool` hiện gửi tổ hợp `Ctrl+V` (trên terminal dùng `Ctrl+Shift+V` vẫn cần dán thủ công).
 
 ---
 
