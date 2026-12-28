@@ -73,6 +73,15 @@ fn secret_hint_and_mime_priority() {
         CaptureMime::FileUriList
     );
 
+    let gnome_files = vec![
+        "x-special/gnome-copied-files".to_string(),
+        "text/plain".to_string(),
+    ];
+    assert_eq!(
+        select_capture_mime(&gnome_files, None),
+        CaptureMime::FileUriList
+    );
+
     let rich = vec![
         "text/plain;charset=utf-8".to_string(),
         "text/html".to_string(),
@@ -127,10 +136,79 @@ fn text_mime_candidates_prefers_exact_lowercase_and_keeps_fallbacks() {
 fn self_copy_guard_suppresses_echo_within_window() {
     let mut guard = SelfCopyGuard::new(SELF_COPY_SUPPRESS_MS);
     guard.mark("abc", 1000);
+    guard.mark("def", 1050);
     assert!(guard.should_suppress("abc", 1100));
+    assert!(guard.should_suppress("def", 1100));
     assert!(guard.should_suppress("abc", 2999));
     assert!(!guard.should_suppress("xyz", 1500));
     assert!(!guard.should_suppress("abc", 3001));
+    assert!(guard.should_suppress("def", 3040));
+    assert!(!guard.should_suppress("def", 3051));
+}
+
+#[test]
+fn ingest_file_uris_normalizes_hash_and_falls_back_for_http_uris() {
+    let tmp = TempDir::new("file-ingest");
+    let crlf = build_new_clip_from_ingest(
+        IngestPayload {
+            mime_types: vec!["text/uri-list".into(), "text/plain".into()],
+            text: Some("/tmp/a.pdf\n/tmp/b.pdf".into()),
+            html: None,
+            uri_list: Some("file:///tmp/a.pdf\r\nfile:///tmp/b.pdf\r\n".into()),
+            image_temp_path: None,
+            image_width: None,
+            image_height: None,
+            source_app: Some("Files".into()),
+            source_app_id: Some("org.gnome.Nautilus.desktop".into()),
+            password_secret: false,
+        },
+        &tmp.0,
+        200,
+    )
+    .unwrap()
+    .unwrap();
+    let gnome = build_new_clip_from_ingest(
+        IngestPayload {
+            mime_types: vec!["x-special/gnome-copied-files".into()],
+            text: None,
+            html: None,
+            uri_list: Some("copy\nfile:///tmp/a.pdf\nfile:///tmp/b.pdf".into()),
+            image_temp_path: None,
+            image_width: None,
+            image_height: None,
+            source_app: Some("Files".into()),
+            source_app_id: Some("org.gnome.Nautilus.desktop".into()),
+            password_secret: false,
+        },
+        &tmp.0,
+        201,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(crlf.kind, ClipKind::File);
+    assert_eq!(crlf.text_content.as_deref(), Some("file:///tmp/a.pdf\nfile:///tmp/b.pdf"));
+    assert_eq!(crlf.hash, gnome.hash);
+    assert_eq!(crlf.text_content, gnome.text_content);
+
+    let http_uri = build_new_clip_from_ingest(
+        IngestPayload {
+            mime_types: vec!["text/uri-list".into(), "text/plain".into()],
+            text: Some("https://example.com/doc.pdf".into()),
+            html: None,
+            uri_list: Some("https://example.com/doc.pdf\r\n".into()),
+            image_temp_path: None,
+            image_width: None,
+            image_height: None,
+            source_app: Some("Chrome".into()),
+            source_app_id: Some("google-chrome.desktop".into()),
+            password_secret: false,
+        },
+        &tmp.0,
+        202,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(http_uri.kind, ClipKind::Link);
 }
 
 #[test]

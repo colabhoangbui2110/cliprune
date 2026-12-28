@@ -176,14 +176,66 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-pub fn parse_file_uris(uri_list: &str) -> Vec<String> {
-    uri_list
-        .lines()
+pub const GNOME_COPIED_FILES_MIME: &str = "x-special/gnome-copied-files";
+pub const URI_LIST_MIME: &str = "text/uri-list";
+
+fn strip_local_file_uri_path(uri: &str) -> Option<&str> {
+    if uri.len() < 8 || !uri[..7].eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    let rest = &uri[7..];
+    if rest.starts_with('/') {
+        Some(rest)
+    } else if rest.len() > 9
+        && rest[..9].eq_ignore_ascii_case("localhost")
+        && rest.as_bytes()[9] == b'/'
+    {
+        Some(&rest[9..])
+    } else {
+        None
+    }
+}
+
+pub fn normalize_file_uris(raw: &str) -> Vec<String> {
+    raw.lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .filter_map(|line| line.strip_prefix("file://"))
-        .map(|path| {
-            let decoded = percent_decode(path.trim_end_matches('/'));
+        .filter(|line| {
+            !line.is_empty()
+                && !line.starts_with('#')
+                && !line.eq_ignore_ascii_case("copy")
+                && !line.eq_ignore_ascii_case("cut")
+        })
+        .filter(|line| strip_local_file_uri_path(line).is_some())
+        .map(|line| {
+            if line.starts_with("file://") {
+                line.to_string()
+            } else {
+                format!("file://{}", &line[7..])
+            }
+        })
+        .collect()
+}
+
+pub fn decode_file_uri_paths(raw: &str) -> Vec<String> {
+    normalize_file_uris(raw)
+        .into_iter()
+        .filter_map(|uri| {
+            let path = strip_local_file_uri_path(&uri)?;
+            let trimmed = if path.len() > 1 {
+                path.trim_end_matches('/')
+            } else {
+                path
+            };
+            let decoded = percent_decode(trimmed);
+            (!decoded.is_empty()).then_some(decoded)
+        })
+        .collect()
+}
+
+pub fn parse_file_uris(uri_list: &str) -> Vec<String> {
+    decode_file_uri_paths(uri_list)
+        .into_iter()
+        .map(|decoded| {
             decoded
                 .rsplit('/')
                 .next()
@@ -192,6 +244,37 @@ pub fn parse_file_uris(uri_list: &str) -> Vec<String> {
                 .to_string()
         })
         .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileClipboardPayloads {
+    pub canonical_uris: String,
+    pub canonical_hash: String,
+    pub gnome_copied_files: Vec<u8>,
+    pub uri_list: Vec<u8>,
+    pub plain_paths: String,
+    pub plain_hash: String,
+}
+
+pub fn build_file_clipboard_payloads(raw: &str) -> Option<FileClipboardPayloads> {
+    let uris = normalize_file_uris(raw);
+    if uris.is_empty() {
+        return None;
+    }
+    let canonical_uris = uris.join("\n");
+    let canonical_hash = sha256_hex(canonical_uris.as_bytes());
+    let gnome_copied_files = format!("copy\n{canonical_uris}").into_bytes();
+    let uri_list = format!("{}\r\n", uris.join("\r\n")).into_bytes();
+    let plain_paths = decode_file_uri_paths(&canonical_uris).join("\n");
+    let plain_hash = sha256_hex(plain_paths.as_bytes());
+    Some(FileClipboardPayloads {
+        canonical_uris,
+        canonical_hash,
+        gnome_copied_files,
+        uri_list,
+        plain_paths,
+        plain_hash,
+    })
 }
 
 fn looks_like_json(trimmed: &str) -> bool {

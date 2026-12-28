@@ -57,6 +57,10 @@ fn classifies_color_link_code_and_text() {
 
 #[test]
 fn classifies_and_decodes_file_uris() {
+    use cliprune::classify::{
+        build_file_clipboard_payloads, decode_file_uri_paths, normalize_file_uris,
+    };
+
     let list = "file:///home/user/B%C3%A1o%20c%C3%A1o.pdf\r\nfile:///tmp/a.png\n";
     let names = parse_file_uris(list);
     assert_eq!(names, vec!["Báo cáo.pdf", "a.png"]);
@@ -64,6 +68,46 @@ fn classifies_and_decodes_file_uris() {
     assert_eq!(classified.kind, ClipKind::File);
     assert!(classified.preview_meta.contains("2"));
     assert!(classified.preview_meta.contains("Báo cáo.pdf"));
+
+    let gnome_fmt = "copy\n# comment\nfile://localhost/home/user/B%C3%A1o%20c%C3%A1o.pdf\r\nfile:///tmp/a.png\n";
+    assert_eq!(
+        normalize_file_uris(gnome_fmt),
+        vec![
+            "file://localhost/home/user/B%C3%A1o%20c%C3%A1o.pdf",
+            "file:///tmp/a.png",
+        ]
+    );
+    assert_eq!(
+        decode_file_uri_paths(gnome_fmt),
+        vec!["/home/user/Báo cáo.pdf", "/tmp/a.png"]
+    );
+
+    let p_crlf = build_file_clipboard_payloads(list).unwrap();
+    let p_lf = build_file_clipboard_payloads(
+        "file:///home/user/B%C3%A1o%20c%C3%A1o.pdf\nfile:///tmp/a.png",
+    )
+    .unwrap();
+    let p_gnome = build_file_clipboard_payloads(
+        "cut\nfile:///home/user/B%C3%A1o%20c%C3%A1o.pdf\nfile:///tmp/a.png",
+    )
+    .unwrap();
+    assert_eq!(p_crlf, p_lf);
+    assert_eq!(p_crlf, p_gnome);
+    assert_eq!(
+        String::from_utf8(p_crlf.gnome_copied_files).unwrap(),
+        "copy\nfile:///home/user/B%C3%A1o%20c%C3%A1o.pdf\nfile:///tmp/a.png"
+    );
+    assert_eq!(
+        String::from_utf8(p_crlf.uri_list).unwrap(),
+        "file:///home/user/B%C3%A1o%20c%C3%A1o.pdf\r\nfile:///tmp/a.png\r\n"
+    );
+    assert_eq!(p_crlf.plain_paths, "/home/user/Báo cáo.pdf\n/tmp/a.png");
+    assert_eq!(
+        p_crlf.canonical_hash,
+        sha256_hex(b"file:///home/user/B%C3%A1o%20c%C3%A1o.pdf\nfile:///tmp/a.png")
+    );
+
+    assert!(build_file_clipboard_payloads("https://example.com/a.pdf\n").is_none());
 }
 
 #[test]

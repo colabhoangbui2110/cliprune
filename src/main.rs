@@ -11,10 +11,13 @@ use std::time::Duration;
 use cliprune::autostart;
 use cliprune::shortcut;
 use cliprune::updater::{self, UpdateInfo, UpdateStatus};
-use cliprune::classify::ClipKind;
+use cliprune::classify::{
+    ClipKind, GNOME_COPIED_FILES_MIME, URI_LIST_MIME, build_file_clipboard_payloads,
+};
 use cliprune::clipboard::{
     IngestPayload, SELF_COPY_SUPPRESS_MS, SelfCopyGuard, build_new_clip_from_ingest,
-    copy_via_wl_copy, trigger_ydotool_paste, ydotool_available, ydotool_socket_ready,
+    copy_via_wl_copy, mark_clip_self_copy, trigger_ydotool_paste, ydotool_available,
+    ydotool_socket_ready,
 };
 use cliprune::ipc::{
     ExtPush, IpcError, IpcRequest, IpcResponse, IpcServer, ServerEvent, default_socket_path,
@@ -597,10 +600,11 @@ fn run_daemon(show_on_start: bool) -> i32 {
     let copy_images_dir = images_dir.clone();
     let copy_sink: Arc<dyn Fn(&Clip, bool, &mut Tx) + Send + Sync> =
         Arc::new(move |clip: &Clip, plain_text: bool, tx: &mut Tx| {
-            copy_guard_ui
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .mark(&clip.hash, now_ms());
+            mark_clip_self_copy(
+                &mut copy_guard_ui.lock().unwrap_or_else(|e| e.into_inner()),
+                clip,
+                now_ms(),
+            );
             if clip.kind == ClipKind::Image {
                 if let Some(rel) = clip.image_path.as_deref() {
                     match fs::read(copy_images_dir.join(rel)) {
@@ -610,6 +614,22 @@ fn run_daemon(show_on_start: bool) -> i32 {
                         Ok(_) => {}
                         Err(err) => eprintln!("cliprune: image copy failed: {err}"),
                     }
+                }
+                return;
+            }
+            if clip.kind == ClipKind::File
+                && let Some(raw) = clip.text_content.as_deref()
+                && let Some(payloads) = build_file_clipboard_payloads(raw)
+            {
+                if plain_text {
+                    tx.copy(payloads.plain_paths);
+                } else {
+                    tx.copy_formats(
+                        ClipboardOffer::new()
+                            .mime(GNOME_COPIED_FILES_MIME, payloads.gnome_copied_files)
+                            .mime(URI_LIST_MIME, payloads.uri_list)
+                            .text(payloads.plain_paths),
+                    );
                 }
                 return;
             }
@@ -817,9 +837,11 @@ fn run_daemon(show_on_start: bool) -> i32 {
                     let res = match s.app.store.stack_pop_head() {
                         Ok(Some(clip)) => {
                             let now = now_ms();
-                            g.lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .mark(&clip.hash, now);
+                            mark_clip_self_copy(
+                                &mut g.lock().unwrap_or_else(|e| e.into_inner()),
+                                &clip,
+                                now,
+                            );
                             let _ = s.app.refresh();
                             let auto_paste = s.app.settings.auto_paste == AutoPasteMode::Ydotool;
                             if auto_paste {
@@ -834,7 +856,22 @@ fn run_daemon(show_on_start: bool) -> i32 {
                 });
                 match rx_r.recv_timeout(Duration::from_secs(3)) {
                     Ok(Ok(Some((clip, auto_paste, ydotool_ok)))) => {
-                        let copy_res = copy_via_wl_copy(&clip, &dispatch_images, false);
+                        let copy_res: Result<(), String> = if clip.kind == ClipKind::File
+                            && let Some(raw) = clip.text_content.as_deref()
+                            && let Some(payloads) = build_file_clipboard_payloads(raw)
+                        {
+                            let offer = ClipboardOffer::new()
+                                .mime(GNOME_COPIED_FILES_MIME, payloads.gnome_copied_files)
+                                .mime(URI_LIST_MIME, payloads.uri_list)
+                                .text(payloads.plain_paths);
+                            rune::clipboard::clipboard_write_formats(offer).or_else(|_| {
+                                copy_via_wl_copy(&clip, &dispatch_images, false)
+                                    .map_err(|e| e.to_string())
+                            })
+                        } else {
+                            copy_via_wl_copy(&clip, &dispatch_images, false)
+                                .map_err(|e| e.to_string())
+                        };
                         if copy_res.is_ok() && auto_paste {
                             let server_opt = dispatch_ipc
                                 .lock()
@@ -847,7 +884,7 @@ fn run_daemon(show_on_start: bool) -> i32 {
                         }
                         match copy_res {
                             Ok(()) => IpcResponse::ok_msg("copied next stack item"),
-                            Err(e) => IpcResponse::err(e.to_string()),
+                            Err(e) => IpcResponse::err(e),
                         }
                     }
                     Ok(Ok(None)) => IpcResponse::ok_msg("stack empty"),

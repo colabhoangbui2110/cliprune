@@ -7,7 +7,8 @@ use std::thread;
 use std::time::Duration;
 
 use crate::classify::{
-    classify_file_uris, classify_image, classify_text, sha256_hex,
+    ClipKind, GNOME_COPIED_FILES_MIME, URI_LIST_MIME, build_file_clipboard_payloads,
+    classify_file_uris, classify_image, classify_text, normalize_file_uris, sha256_hex,
 };
 use crate::store::{Clip, NewClip};
 
@@ -106,7 +107,8 @@ pub fn select_capture_mime(mime_types: &[String], secret_hint_value: Option<&str
         || has_mime(mime_types, "UTF8_STRING")
         || has_mime(mime_types, "STRING");
     let has_html = has_mime(mime_types, "text/html");
-    let has_uri = has_mime(mime_types, "text/uri-list");
+    let has_uri = has_mime(mime_types, URI_LIST_MIME)
+        || has_mime(mime_types, GNOME_COPIED_FILES_MIME);
     let has_png = has_mime(mime_types, "image/png");
 
     if has_uri {
@@ -125,30 +127,44 @@ pub fn select_capture_mime(mime_types: &[String], secret_hint_value: Option<&str
 #[derive(Debug, Clone)]
 pub struct SelfCopyGuard {
     window_ms: i64,
-    last: Option<(String, i64)>,
+    entries: Vec<(String, i64)>,
 }
 
 impl SelfCopyGuard {
     pub fn new(window_ms: i64) -> Self {
         Self {
             window_ms,
-            last: None,
+            entries: Vec::new(),
         }
     }
 
     pub fn mark(&mut self, hash: &str, now_ms: i64) {
-        self.last = Some((hash.to_string(), now_ms + self.window_ms));
+        if hash.is_empty() {
+            return;
+        }
+        let deadline = now_ms + self.window_ms;
+        self.entries.retain(|(_, exp)| *exp >= now_ms);
+        if let Some(existing) = self.entries.iter_mut().find(|(h, _)| h == hash) {
+            existing.1 = deadline;
+        } else {
+            self.entries.push((hash.to_string(), deadline));
+        }
     }
 
     pub fn should_suppress(&mut self, hash: &str, now_ms: i64) -> bool {
-        if let Some((ref last_hash, deadline)) = self.last {
-            if now_ms > deadline {
-                self.last = None;
-                return false;
-            }
-            return last_hash == hash;
-        }
-        false
+        self.entries.retain(|(_, exp)| *exp >= now_ms);
+        self.entries.iter().any(|(h, _)| h == hash)
+    }
+}
+
+pub fn mark_clip_self_copy(guard: &mut SelfCopyGuard, clip: &Clip, now_ms: i64) {
+    guard.mark(&clip.hash, now_ms);
+    if clip.kind == ClipKind::File
+        && let Some(raw) = clip.text_content.as_deref()
+        && let Some(payloads) = build_file_clipboard_payloads(raw)
+    {
+        guard.mark(&payloads.canonical_hash, now_ms);
+        guard.mark(&payloads.plain_hash, now_ms);
     }
 }
 
@@ -255,18 +271,39 @@ pub fn build_new_clip_from_ingest(
             }))
         }
         CaptureMime::FileUriList => {
-            let Some(uri_list) = payload.uri_list.or(payload.text) else {
+            let raw = payload.uri_list.as_deref().or(payload.text.as_deref()).unwrap_or("");
+            let uris = normalize_file_uris(raw);
+            if !uris.is_empty() {
+                let canonical = uris.join("\n");
+                let classified = classify_file_uris(&canonical);
+                return Ok(Some(NewClip {
+                    hash: sha256_hex(canonical.as_bytes()),
+                    kind: classified.kind,
+                    text_content: Some(canonical),
+                    html_content: None,
+                    image_bytes: None,
+                    image_width: None,
+                    image_height: None,
+                    source_app: payload.source_app,
+                    source_app_id: payload.source_app_id,
+                    preview_meta: classified.preview_meta,
+                    copied_at: now_ms,
+                }));
+            }
+            let Some(text) = payload
+                .text
+                .or(payload.uri_list)
+                .filter(|t| !t.trim().is_empty())
+            else {
                 return Ok(None);
             };
-            if uri_list.trim().is_empty() {
-                return Ok(None);
-            }
-            let classified = classify_file_uris(&uri_list);
+            let classified = classify_text(&text);
+            let html_content = payload.html.filter(|h| !h.trim().is_empty());
             Ok(Some(NewClip {
-                hash: sha256_hex(uri_list.trim().as_bytes()),
+                hash: sha256_hex(text.as_bytes()),
                 kind: classified.kind,
-                text_content: Some(uri_list.trim().to_string()),
-                html_content: None,
+                text_content: Some(text),
+                html_content,
                 image_bytes: None,
                 image_width: None,
                 image_height: None,
@@ -351,11 +388,20 @@ pub fn copy_text_via_wl_copy(text: &str) -> Result<(), ClipError> {
 pub fn copy_via_wl_copy(
     clip: &Clip,
     images_dir: &Path,
-    _plain_only: bool,
+    plain_only: bool,
 ) -> Result<(), ClipError> {
     if let Some(rel) = clip.image_path.as_deref() {
         let bytes = fs::read(images_dir.join(rel))?;
         return run_detached_stdin_cmd("wl-copy", &["--type", "image/png"], &bytes);
+    }
+    if clip.kind == ClipKind::File
+        && let Some(raw) = clip.text_content.as_deref()
+        && let Some(payloads) = build_file_clipboard_payloads(raw)
+    {
+        if plain_only {
+            return copy_text_via_wl_copy(&payloads.plain_paths);
+        }
+        return run_detached_stdin_cmd("wl-copy", &["--type", URI_LIST_MIME], &payloads.uri_list);
     }
     let text = clip.text_content.as_deref().unwrap_or("");
     copy_text_via_wl_copy(text)
@@ -486,14 +532,26 @@ pub fn spawn_wl_paste_watcher(
                     }
                 }
                 CaptureMime::FileUriList => {
-                    if let Some(bytes) = wl_paste_bytes("text/uri-list", MAX_IMAGE_BYTES) {
+                    let raw = if has_mime(&mime_types, URI_LIST_MIME) {
+                        wl_paste_bytes(URI_LIST_MIME, MAX_IMAGE_BYTES)
+                    } else {
+                        None
+                    }
+                    .or_else(|| {
+                        has_mime(&mime_types, GNOME_COPIED_FILES_MIME)
+                            .then(|| wl_paste_bytes(GNOME_COPIED_FILES_MIME, MAX_IMAGE_BYTES))
+                            .flatten()
+                    });
+                    if let Some(bytes) = raw {
                         let uri = String::from_utf8_lossy(&bytes).into_owned();
-                        if !uri.trim().is_empty() {
-                            let classified = classify_file_uris(&uri);
+                        let uris = normalize_file_uris(&uri);
+                        if !uris.is_empty() {
+                            let canonical = uris.join("\n");
+                            let classified = classify_file_uris(&canonical);
                             on_event(NewClip {
-                                hash: sha256_hex(uri.trim().as_bytes()),
+                                hash: sha256_hex(canonical.as_bytes()),
                                 kind: classified.kind,
-                                text_content: Some(uri.trim().to_string()),
+                                text_content: Some(canonical),
                                 html_content: None,
                                 image_bytes: None,
                                 image_width: None,
@@ -503,7 +561,29 @@ pub fn spawn_wl_paste_watcher(
                                 preview_meta: classified.preview_meta,
                                 copied_at: now_unix_ms(),
                             });
+                            continue;
                         }
+                    }
+                    let fallback = text_mime_candidates(&mime_types).into_iter().find_map(|mime| {
+                        let bytes = wl_paste_bytes(&mime, MAX_IMAGE_BYTES)?;
+                        let decoded = String::from_utf8_lossy(&bytes).into_owned();
+                        (!decoded.trim().is_empty()).then_some(decoded)
+                    });
+                    if let Some(text) = fallback {
+                        let classified = classify_text(&text);
+                        on_event(NewClip {
+                            hash: sha256_hex(text.as_bytes()),
+                            kind: classified.kind,
+                            text_content: Some(text),
+                            html_content: None,
+                            image_bytes: None,
+                            image_width: None,
+                            image_height: None,
+                            source_app: None,
+                            source_app_id: None,
+                            preview_meta: classified.preview_meta,
+                            copied_at: now_unix_ms(),
+                        });
                     }
                 }
                 CaptureMime::Text { has_html } => {
